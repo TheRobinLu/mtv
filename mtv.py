@@ -140,7 +140,17 @@ def subtitle_file(path, cues):
 
 
 def display_text(text):
-    return "".join(" " if unicodedata.category(c).startswith("P") else c for c in text)
+    result = []
+    punctuation_count = 0
+    for char in text:
+        if unicodedata.category(char).startswith("P"):
+            punctuation_count += 1
+            if punctuation_count <= 3:
+                result.append(" ")
+        else:
+            punctuation_count = 0
+            result.append(char)
+    return "".join(result)
 
 
 MOTIONS = {"缓慢推近": "1+0.07*on/{n}", "缓慢拉远": "1.07-0.07*on/{n}", "静止": "1"}
@@ -177,7 +187,7 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
             subtitle_file(folder / "lyrics.srt", cues)
             filters.append("subtitles=lyrics.srt:force_style='FontName=KaiTi,FontSize=14,MarginV=40,Outline=1'")
         opening = "\n".join(f'<font size="{size}">{clean}</font>'
-                            for text, size in ((title, 22), (subtitle, 18), (author, 10))
+                            for text, size in ((title, 22), (subtitle, 8), (author, 10))
                             if (clean := display_text(text.strip())).strip())
         if opening:
             subtitle_file(folder / "opening.srt", [(0, min(10, length), opening)])

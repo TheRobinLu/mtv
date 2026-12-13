@@ -2,15 +2,39 @@ import unittest
 import subprocess
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
-from mtv import ctc_spans, display_text, duration, lyrics, render, tool, validate
+from mtv import ctc_spans, display_text, duration, lyrics, render, subtitle_file, tool, validate
 
 
 class TimelineTests(unittest.TestCase):
+    def test_opening_subtitle_size_with_and_without_fade(self):
+        ffmpeg = tool("ffmpeg")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio, image = root / "audio.wav", root / "image.png"
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                            "-t", "1", str(audio)], check=True)
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=black:s=64x64",
+                            "-frames:v", "1", str(image)], check=True)
+            for effect in ("无动画", "淡入淡出"):
+                with self.subTest(effect=effect), patch("mtv.subtitle_file", wraps=subtitle_file) as write:
+                    render(audio, [image], [(0.8, 1, "Lyric")], root / "out.mp4", title="Title",
+                           subtitle="Subtitle", author="Author", text_effect=effect)
+                    opening = next(call.args[1] for call in write.call_args_list
+                                   if call.args[0].name == "opening.srt")
+                    self.assertEqual(opening[0][2], '<font size="22">Title</font>\n'
+                                                   '<font size="8">Subtitle</font>\n'
+                                                   '<font size="10">Author</font>')
+
     def test_display_replaces_each_punctuation_mark_without_changing_line_breaks(self):
         self.assertEqual(display_text("相逢，别离……\nHi! 再见..."), "相逢 别离  \nHi  再见   ")
+
+    def test_display_limits_consecutive_punctuation_to_three_spaces(self):
+        self.assertEqual(display_text("甲！！！！！！乙，。！？丙...……丁！ ？！\n！！！...！"),
+                         "甲   乙   丙   丁    \n   ")
 
     def test_skip_directions_but_keep_repeats(self):
         self.assertEqual(lyrics("[Intro]\n又[声部]相逢\n\n又相逢"), ["又相逢", "又相逢"])

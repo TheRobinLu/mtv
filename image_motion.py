@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QHBox
 from appearance import icon
 from mtv import tool
 
-EFFECTS = ("水波", "窗帘轻摆", "星空闪烁")
+EFFECTS = ("水波微漾", "窗帘轻摆", "星空闪烁", "烟汽扰动", "长发飘逸", "枝叶摇曳")
 FPS, FRAMES = 12, 48
 
 
@@ -39,26 +39,62 @@ class Motion:
             for idx in rng.choice(len(xs), count, replace=False):
                 self.stars.append((int(xs[idx]), int(ys[idx]), rng.uniform(0, math.tau),
                                    int(rng.integers(1, 4))))
-        self.amplitude = min(x1 - x0, y1 - y0) * (.009 if effect == "水波" else .026) * self.strength
+        self.amplitude = min(x1 - x0, y1 - y0) * (.009 if effect == "水波微漾" else .026) * self.strength
 
-    def frame(self, i):
+    def frame(self, i, photo=None):
+        photo = self.photo if photo is None else photo
         phase = math.tau * (i % FRAMES) / FRAMES
         if self.effect == "星空闪烁":
-            light = Image.new("L", self.photo.size)
+            light = Image.new("L", photo.size)
             draw = ImageDraw.Draw(light)
-            radius = max(1, round(min(self.photo.size) / 500))
+            radius = max(1, round(min(photo.size) / 500))
             for x, y, angle, speed in self.stars:
-                v = round(220 * self.strength * ((1 + math.cos(angle + speed * phase)) / 2) ** 2)
+                intensity = self.strength * ((1 + math.cos(angle + speed * phase)) / 2) ** 2
+                v = round(255 * (1 - (1 - intensity) ** 2))
                 draw.line((x-radius*2, y, x+radius*2, y), fill=v//3)
                 draw.line((x, y-radius*2, x, y+radius*2), fill=v//3)
                 draw.ellipse((x-radius, y-radius, x+radius, y+radius), fill=v)
-            moved = Image.composite(Image.new("RGBA", self.photo.size, (255, 248, 219)), self.photo, light)
-            moved.putalpha(self.photo.getchannel("A"))
+            moved = Image.composite(Image.new("RGBA", photo.size, (255, 255, 255)), photo, light)
+            moved.putalpha(photo.getchannel("A"))
+        elif self.effect in ("烟汽扰动", "长发飘逸", "枝叶摇曳"):
+            x0, y0, x1, y1 = self.bounds
+            width, height = x1 - x0, y1 - y0
+            amplitude = min(width, height) * 0.045 * self.strength
+
+            def point(x, y):
+                u, t = (x - x0) / width, (y - y0) / height
+                if self.effect == "烟汽扰动":
+                    dx = amplitude * (0.65 * math.sin(phase + math.tau * 2 * t + 2 * u)
+                                      + 0.35 * math.sin(2 * phase + math.tau * t + 4 * u))
+                    dy = amplitude * 0.35 * math.sin(phase + math.tau * t + 3 * u)
+                elif self.effect == "长发飘逸":
+                    sway = t ** 1.5
+                    dx = amplitude * sway * (0.75 * math.sin(phase - 2 * t + 2 * u)
+                                             + 0.25 * math.sin(2 * phase + math.tau * u - t))
+                    dy = amplitude * 0.15 * sway * math.sin(phase + math.tau * u)
+                else:
+                    sway = (1 - t) ** 1.5
+                    dx = amplitude * sway * (0.75 * math.sin(phase + 2 * u + 2 * t)
+                                             + 0.25 * math.sin(2 * phase + math.tau * u))
+                    dy = amplitude * 0.2 * sway * math.sin(phase + math.tau * u + t)
+                return x + dx, y + dy
+
+            mesh = []
+            xstep, ystep = max(1, width // 24), max(1, height // 40)
+            for top in range(y0, y1, ystep):
+                bottom = min(top + ystep, y1)
+                for left in range(x0, x1, xstep):
+                    right = min(left + xstep, x1)
+                    mesh.append(((left, top, right, bottom),
+                                 (*point(left, top), *point(left, bottom),
+                                  *point(right, bottom), *point(right, top))))
+            moved = photo.transform(photo.size, Image.Transform.MESH, mesh, Image.Resampling.BILINEAR)
+            moved = Image.composite(moved, photo, moved.getchannel("A"))
         else:
             x0, y0, x1, y1 = self.bounds
             def offset(y):
                 t = (y-y0) / (y1-y0)
-                if self.effect == "水波":
+                if self.effect == "水波微漾":
                     return self.amplitude * math.sin(phase + math.tau * 5*t)
                 return self.amplitude * t*t * math.sin(phase - 2*t)
             mesh = []
@@ -69,9 +105,67 @@ class Motion:
                 mesh.append(((x0, top, x1, bottom),
                              (x0+a, top, x0+b, bottom, x1+b, bottom, x1+a, top)))
             # Keep the original edge where displaced pixels fall outside the image.
-            moved = self.photo.transform(self.photo.size, Image.Transform.MESH, mesh, Image.Resampling.BILINEAR)
-            moved = Image.composite(moved, self.photo, moved.getchannel("A"))
-        return Image.composite(moved, self.photo, self.mask)
+            moved = photo.transform(photo.size, Image.Transform.MESH, mesh, Image.Resampling.BILINEAR)
+            moved = Image.composite(moved, photo, moved.getchannel("A"))
+        return Image.composite(moved, photo, self.mask)
+
+
+class AnimatedSource:
+    def __init__(self, path, size):
+        self.path = Path(path)
+        self.size = size
+        self.durations = []
+        with Image.open(self.path) as image:
+            if image.format != "WEBP" or not image.is_animated:
+                raise ValueError("请选择动态 WebP 图片。")
+            self.loop = image.info.get("loop", 0)
+            for index in range(image.n_frames):
+                image.seek(index)
+                image.load()
+                duration = image.info.get("duration")
+                if not isinstance(duration, int) or duration <= 0:
+                    raise ValueError("动态 WebP 包含无效的帧时长。")
+                self.durations.append(duration)
+        self.duration = sum(self.durations)
+        self.cycles = max(1, round(self.duration / (FRAMES * 1000 / FPS)))
+
+    def frames(self, motion):
+        elapsed = 0
+        with Image.open(self.path) as image:
+            if image.format != "WEBP" or image.n_frames != len(self.durations):
+                raise ValueError("源 WebP 已更改，请重新打开。")
+            for index, duration in enumerate(self.durations):
+                image.seek(index)
+                image.load()
+                if image.info.get("duration") != duration:
+                    raise ValueError("源 WebP 已更改，请重新打开。")
+                photo = ImageOps.exif_transpose(image).convert("RGBA")
+                if photo.size != self.size:
+                    photo = photo.resize(self.size, Image.Resampling.LANCZOS)
+                steps = max(1, math.ceil(duration * FPS / 1000))
+                for step in range(steps):
+                    start = round(step * duration / steps)
+                    end = round((step + 1) * duration / steps)
+                    phase = FRAMES * self.cycles * (elapsed + start) / self.duration
+                    yield motion.frame(phase, photo), end - start
+                elapsed += duration
+
+
+def export_animated_webp(motion, source, path):
+    path = Path(path)
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        result = Path(tmp) / "motion.webp"
+        frames, durations = [], []
+        for frame, duration in source.frames(motion):
+            frames.append(frame)
+            durations.append(duration)
+        frames[0].save(result, format="WEBP", save_all=True, append_images=frames[1:],
+                       duration=durations, loop=source.loop, lossless=True)
+        with Image.open(result) as check:
+            if not check.is_animated:
+                raise ValueError("所选区域没有产生可见变化，请选择有纹理的区域或更换特效。")
+        os.replace(result, path)
+    return str(path)
 
 
 def export_webp(motion, path):
@@ -154,6 +248,8 @@ class MotionDialog(QDialog):
         super().__init__(parent)
         self.job_type, self.job = job_type, None
         self.source = None
+        self.animated_source = None
+        self.preview_frames = None
         self.setWindowTitle("图片动效素材工坊")
         self.setWindowIcon(icon("motion"))
         layout = QVBoxLayout(self)
@@ -164,6 +260,7 @@ class MotionDialog(QDialog):
         top.addWidget(load)
         self.effect = QComboBox()
         self.effect.addItems(EFFECTS)
+        self.effect.setToolTip("烟汽：涂选烟雾区域；长发：从发根向下涂选；枝叶：从枝干向上涂选。")
         top.addWidget(self.effect)
         self.strength = QSpinBox()
         self.strength.setRange(1, 100)
@@ -189,7 +286,7 @@ class MotionDialog(QDialog):
             button = QPushButton(label)
             button.clicked.connect(fn)
             edit.addWidget(button)
-        self.status = QLabel("静态图片 → 涂选区域 → 预览 → 导出 4 秒循环 WebP（最长边 1280 像素）")
+        self.status = QLabel("涂选区域 → 预览 → 导出 WebP：静图 4 秒，动图保留原时长（最长边 1280 像素）")
         layout.addWidget(self.status)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -197,19 +294,22 @@ class MotionDialog(QDialog):
         self.strength.valueChanged.connect(self.stop_preview)
 
     def open_photo(self):
-        path, _ = QFileDialog.getOpenFileName(self, "打开静态图片", "", "图片 (*.jpg *.jpeg *.png *.webp)")
+        path, _ = QFileDialog.getOpenFileName(self, "打开图片", "", "图片 (*.jpg *.jpeg *.png *.webp)")
         if not path:
             return
         try:
             with Image.open(path) as im:
-                if getattr(im, "is_animated", False):
-                    raise ValueError("请选择静态图片。已有动图可直接在工作室中使用。")
+                animated = getattr(im, "is_animated", False)
+                if animated and im.format != "WEBP":
+                    raise ValueError("仅支持动态 WebP 图片。")
                 photo = ImageOps.exif_transpose(im).convert("RGBA")
                 photo.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+            animated_source = AnimatedSource(path, photo.size) if animated else None
         except (OSError, ValueError, Image.DecompressionBombError) as exc:
             return self.error(exc)
         self.stop_preview()
         self.source = Path(path)
+        self.animated_source = animated_source
         self.photo = photo
         self.canvas.load(photo)
         self.status.setText(f"{self.source.name}　请涂选效果区域，青色表示已选。")
@@ -226,13 +326,16 @@ class MotionDialog(QDialog):
 
     def stop_preview(self):
         self.timer.stop()
+        if self.preview_frames is not None:
+            self.preview_frames.close()
+            self.preview_frames = None
         self.canvas.editing = True
         if self.source:
             self.canvas.overlay()
 
     def motion(self):
         if not self.source:
-            raise ValueError("请先打开一张静态图片。")
+            raise ValueError("请先打开一张图片。")
         return Motion(self.photo, self.canvas.mask.resize(self.photo.size, Image.Resampling.NEAREST),
                       self.effect.currentText(), self.strength.value())
 
@@ -244,13 +347,27 @@ class MotionDialog(QDialog):
         except ValueError as exc:
             return self.error(exc)
         self.index = 0
+        if self.animated_source:
+            self.preview_frames = self.animated_source.frames(self.animation)
         self.canvas.editing = False
         self.tick()
-        self.timer.start(round(1000/FPS))
 
     def tick(self):
-        self.canvas.show_image(self.animation.frame(self.index).resize(self.canvas.photo.size, Image.Resampling.BILINEAR))
-        self.index = (self.index+1) % FRAMES
+        try:
+            if self.animated_source:
+                try:
+                    frame, duration = next(self.preview_frames)
+                except StopIteration:
+                    self.preview_frames = self.animated_source.frames(self.animation)
+                    frame, duration = next(self.preview_frames)
+            else:
+                frame, duration = self.animation.frame(self.index), round(1000/FPS)
+                self.index = (self.index+1) % FRAMES
+            self.canvas.show_image(frame.resize(self.canvas.photo.size, Image.Resampling.BILINEAR))
+            self.timer.start(duration)
+        except (OSError, ValueError) as exc:
+            self.stop_preview()
+            self.error(exc)
 
     def export(self):
         try:
@@ -266,7 +383,10 @@ class MotionDialog(QDialog):
             return self.error("请选择不同于原图的输出文件。")
         self.status.setText("正在导出循环动图…")
         self.setEnabled(False)
-        self.job = self.job_type(lambda: export_webp(animation, name))
+        if self.animated_source:
+            self.job = self.job_type(lambda: export_animated_webp(animation, self.animated_source, name))
+        else:
+            self.job = self.job_type(lambda: export_webp(animation, name))
         self.job.result.connect(lambda p: self.status.setText(f"已导出：{p}"))
         self.job.error.connect(self.error)
         self.job.finished.connect(lambda: self.setEnabled(True))
@@ -274,5 +394,5 @@ class MotionDialog(QDialog):
 
     def reject(self):
         if not self.job or not self.job.isRunning():
-            self.timer.stop()
+            self.stop_preview()
             super().reject()

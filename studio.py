@@ -16,6 +16,7 @@ from mtv import MOTIONS, TEXT_EFFECTS, TONES, TRANSITIONS, align, duration, load
 
 ROOT = Path(__file__).resolve().parent
 PROJECT_FILTER = "MTV 项目 (*.json)"
+APP_VERSION = "0.2.0"
 
 
 class Job(QThread):
@@ -38,7 +39,7 @@ class Job(QThread):
 class Studio(QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("歌词 MTV 工作室")
+        self.setWindowTitle("MTV Studio")
         self.setWindowIcon(icon("music"))
         self.resize(880, 600)
         self.job = None
@@ -66,6 +67,8 @@ class Studio(QWidget):
         menu.addAction(icon("exit"), "退出", self.close, "Ctrl+Q")
         tools_menu = menubar.addMenu("工具")
         tools_menu.addAction(icon("motion"), "图片动效素材工坊…", self.open_motion_tool)
+        about_menu = menubar.addMenu("关于")
+        about_menu.addAction("关于 MTV Studio", self.show_about)
         self.info = QLabel()
         layout.addWidget(self.info)
         opening = QGroupBox("片头字幕（视频开头 10 秒）")
@@ -85,7 +88,7 @@ class Studio(QWidget):
         bar = QHBoxLayout(effects)
         bar.setSpacing(20)
         self.effect_boxes = {}
-        for key, label, options, glyph in [("motion", "微动", MOTIONS, "motion"), ("transition", "转场", TRANSITIONS, "transition"),
+        for key, label, options, glyph in [("motion", "运动", MOTIONS, "motion"), ("transition", "转场", TRANSITIONS, "transition"),
                                            ("tone", "色调", TONES, "tone"), ("text_effect", "片头文字", TEXT_EFFECTS, "title")]:
             box = QComboBox()
             for option in options:
@@ -127,6 +130,11 @@ class Studio(QWidget):
             self.read_rows(ROOT / "timeline.csv")
         self.saved_state = self.project_data(ROOT)
 
+    def show_about(self):
+        QMessageBox.about(self, "关于 MTV Studio",
+                          f"MTV Studio\n版本：{APP_VERSION}\n\n"
+                          "通过图片和歌曲制作MTV，支持图片动效，字幕和视频导出。\n\n贡献者：Robin")
+
     def open_motion_tool(self):
         MotionDialog(Job, self).exec()
 
@@ -157,7 +165,7 @@ class Studio(QWidget):
     def mark_saved(self, path):
         self.project_path = path
         self.saved_state = self.project_data(ROOT)
-        self.setWindowTitle(f"{path.name if path else '未命名项目'} — 歌词 MTV 工作室")
+        self.setWindowTitle(f"{path.name if path else '未命名项目'} — MTV Studio")
         if path:
             self.remember(path)
 
