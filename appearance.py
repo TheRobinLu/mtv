@@ -1,4 +1,5 @@
 from functools import lru_cache
+from pathlib import Path
 
 from PySide6.QtCore import QByteArray, Qt
 from PySide6.QtGui import QIcon, QPainter, QPixmap
@@ -26,6 +27,15 @@ _PATHS = {
     "tone": "M12 3s-7 8-7 12a7 7 0 0 0 14 0c0-4-7-12-7-12z M15 17l1-2",
     "title": "M3 5h18 M12 5v15 M8 20h8",
 }
+
+
+@lru_cache(maxsize=1)
+def app_icon():
+    path = Path(__file__).resolve().parent / "crystal_logo.jpg"
+    image = QPixmap(str(path))
+    if image.isNull():
+        raise RuntimeError(f"无法加载应用图标：{path}")
+    return QIcon(image)
 
 
 @lru_cache(maxsize=None)

@@ -5,13 +5,13 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFilter, ImageOps, ImageQt
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageQt
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel,
-                               QMessageBox, QPushButton, QSpinBox, QVBoxLayout)
+                               QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout)
 
-from appearance import icon
+from appearance import app_icon, icon
 from mtv import tool
 
 EFFECTS = ("水波微漾", "窗帘轻摆", "星空闪烁", "烟汽扰动", "长发飘逸", "枝叶摇曳")
@@ -33,12 +33,17 @@ class Motion:
         x0, y0, x1, y1 = bounds
         rng = np.random.default_rng(42)
         self.stars = []
+        self.large_stars = []
         if effect == "星空闪烁":
             ys, xs = np.nonzero(np.asarray(mask))
             count = min(len(xs), max(1, round(120 * len(xs) / (photo.width * photo.height))))
             for idx in rng.choice(len(xs), count, replace=False):
                 self.stars.append((int(xs[idx]), int(ys[idx]), rng.uniform(0, math.tau),
                                    int(rng.integers(1, 4))))
+            count = min(len(xs), max(1, round(5 * len(xs) / (photo.width * photo.height))))
+            for idx in rng.choice(len(xs), count, replace=False):
+                self.large_stars.append((int(xs[idx]), int(ys[idx]), rng.uniform(0, math.tau),
+                                         int(rng.integers(1, 4)), rng.uniform(0.8, 1.3)))
         self.amplitude = min(x1 - x0, y1 - y0) * (.009 if effect == "水波微漾" else .026) * self.strength
 
     def frame(self, i, photo=None):
@@ -48,12 +53,29 @@ class Motion:
             light = Image.new("L", photo.size)
             draw = ImageDraw.Draw(light)
             radius = max(1, round(min(photo.size) / 500))
-            for x, y, angle, speed in self.stars:
+            def brightness(angle, speed):
                 intensity = self.strength * ((1 + math.cos(angle + speed * phase)) / 2) ** 2
-                v = round(255 * (1 - (1 - intensity) ** 2))
+                return round(255 * (1 - (1 - intensity) ** 2))
+            for x, y, angle, speed in self.stars:
+                v = brightness(angle, speed)
                 draw.line((x-radius*2, y, x+radius*2, y), fill=v//3)
                 draw.line((x, y-radius*2, x, y+radius*2), fill=v//3)
                 draw.ellipse((x-radius, y-radius, x+radius, y+radius), fill=v)
+            rays = Image.new("L", photo.size)
+            glow = Image.new("L", photo.size)
+            ray_draw, glow_draw = ImageDraw.Draw(rays), ImageDraw.Draw(glow)
+            ray_length = max(5, round(min(photo.size) / 50))
+            for x, y, angle, speed, size in self.large_stars:
+                v = brightness(angle, speed)
+                length = max(3, round(ray_length * size))
+                core = max(1, round(length / 6))
+                glow_draw.ellipse((x-core*2, y-core*2, x+core*2, y+core*2), fill=v//2)
+                ray_draw.polygon(((x, y-length), (x+core, y-core), (x+length, y),
+                                  (x+core, y+core), (x, y+length), (x-core, y+core),
+                                  (x-length, y), (x-core, y-core)), fill=v*2//3)
+                ray_draw.ellipse((x-core, y-core, x+core, y+core), fill=v)
+            light = ImageChops.lighter(light, glow.filter(ImageFilter.GaussianBlur(max(1, ray_length / 5))))
+            light = ImageChops.lighter(light, rays)
             moved = Image.composite(Image.new("RGBA", photo.size, (255, 255, 255)), photo, light)
             moved.putalpha(photo.getchannel("A"))
         elif self.effect in ("烟汽扰动", "长发飘逸", "枝叶摇曳"):
@@ -187,7 +209,8 @@ def export_webp(motion, path):
                     proc.stdin.close()
                 if proc.wait():
                     log.seek(0)
-                    raise ValueError("WebP 编码失败：" + log.read().decode(errors="replace"))
+                    raise ValueError(f"WebP 编码失败（退出码 {proc.returncode}）：" +
+                                     log.read().decode(errors="replace"))
         with Image.open(result) as check:
             if not check.is_animated:
                 raise ValueError("所选区域没有产生可见变化，请选择有纹理的区域或更换特效。")
@@ -199,18 +222,27 @@ class Canvas(QLabel):
     def __init__(self):
         super().__init__("打开照片后，在要动的地方涂抹")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setScaledContents(True)
         self.photo = None
         self.last = None
         self.editing = True
         self.radius = 18
         self.erase = False
+        self.zoom = 100
 
     def load(self, photo):
         self.photo = photo.copy()
-        self.photo.thumbnail((680, 420), Image.Resampling.LANCZOS)
+        self.fit_scale = min(1, 680 / photo.width, 420 / photo.height)
         self.mask = Image.new("L", self.photo.size)
-        self.setFixedSize(*self.photo.size)
+        self.set_zoom(self.zoom)
         self.overlay()
+
+    def set_zoom(self, value):
+        self.zoom = value
+        if self.photo:
+            scale = self.fit_scale * value / 100
+            self.setFixedSize(max(1, round(self.photo.width * scale)),
+                              max(1, round(self.photo.height * scale)))
 
     def show_image(self, image):
         self.setPixmap(QPixmap.fromImage(ImageQt.ImageQt(image)))
@@ -220,8 +252,9 @@ class Canvas(QLabel):
         self.show_image(Image.composite(tint, self.photo, self.mask.point(lambda v: v//3)))
 
     def paint_at(self, event):
-        x, y = event.position().toPoint().toTuple()
-        r = self.radius
+        x = int(event.position().x() * self.photo.width / self.width())
+        y = int(event.position().y() * self.photo.height / self.height())
+        r = max(1, round(self.radius * self.photo.width / self.width()))
         draw = ImageDraw.Draw(self.mask)
         ink = 0 if self.erase else 255
         if self.last:
@@ -251,7 +284,8 @@ class MotionDialog(QDialog):
         self.animated_source = None
         self.preview_frames = None
         self.setWindowTitle("图片动效素材工坊")
-        self.setWindowIcon(icon("motion"))
+        self.setWindowIcon(app_icon())
+        self.resize(880, 650)
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         layout.addLayout(top)
@@ -269,13 +303,36 @@ class MotionDialog(QDialog):
         top.addWidget(QLabel("强度"))
         top.addWidget(self.strength)
         self.canvas = Canvas()
-        layout.addWidget(self.canvas, 1, Qt.AlignmentFlag.AlignCenter)
+        top.addWidget(QLabel("缩放"))
+        zoom_out = QPushButton("-")
+        zoom_out.setFixedWidth(32)
+        zoom_out.setToolTip("缩小视图")
+        top.addWidget(zoom_out)
+        self.zoom = QSpinBox()
+        self.zoom.setRange(25, 800)
+        self.zoom.setSingleStep(25)
+        self.zoom.setValue(100)
+        self.zoom.setSuffix("%")
+        self.zoom.setToolTip("100% 为适合窗口的初始视图")
+        self.zoom.valueChanged.connect(self.set_zoom)
+        top.addWidget(self.zoom)
+        zoom_in = QPushButton("+")
+        zoom_in.setFixedWidth(32)
+        zoom_in.setToolTip("放大视图")
+        top.addWidget(zoom_in)
+        zoom_out.clicked.connect(self.zoom.stepDown)
+        zoom_in.clicked.connect(self.zoom.stepUp)
+        self.scroll = QScrollArea()
+        self.scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.scroll.setWidget(self.canvas)
+        layout.addWidget(self.scroll, 1)
         edit = QHBoxLayout()
         layout.addLayout(edit)
         edit.addWidget(QLabel("笔刷半径"))
         radius = QSpinBox()
         radius.setRange(2, 100)
         radius.setValue(self.canvas.radius)
+        radius.setToolTip("缩放视图时保持屏幕上的笔刷大小")
         radius.valueChanged.connect(lambda n: setattr(self.canvas, "radius", n))
         edit.addWidget(radius)
         erase = QCheckBox("擦除")
@@ -292,6 +349,20 @@ class MotionDialog(QDialog):
         self.timer.timeout.connect(self.tick)
         self.effect.currentIndexChanged.connect(self.stop_preview)
         self.strength.valueChanged.connect(self.stop_preview)
+
+    def set_zoom(self, value):
+        if not self.canvas.photo:
+            self.canvas.set_zoom(value)
+            return
+        bars = (self.scroll.horizontalScrollBar(), self.scroll.verticalScrollBar())
+        viewport = self.scroll.viewport()
+        dimensions = ((self.canvas.width(), viewport.width()), (self.canvas.height(), viewport.height()))
+        centers = [(bar.value() + area / 2 - max(0, (area - size) / 2)) / size
+                   for bar, (size, area) in zip(bars, dimensions)]
+        self.canvas.set_zoom(value)
+        dimensions = ((self.canvas.width(), viewport.width()), (self.canvas.height(), viewport.height()))
+        for bar, center, (size, area) in zip(bars, centers, dimensions):
+            bar.setValue(round(center * size + max(0, (area - size) / 2) - area / 2))
 
     def open_photo(self):
         path, _ = QFileDialog.getOpenFileName(self, "打开图片", "", "图片 (*.jpg *.jpeg *.png *.webp)")
@@ -363,7 +434,7 @@ class MotionDialog(QDialog):
             else:
                 frame, duration = self.animation.frame(self.index), round(1000/FPS)
                 self.index = (self.index+1) % FRAMES
-            self.canvas.show_image(frame.resize(self.canvas.photo.size, Image.Resampling.BILINEAR))
+            self.canvas.show_image(frame)
             self.timer.start(duration)
         except (OSError, ValueError) as exc:
             self.stop_preview()

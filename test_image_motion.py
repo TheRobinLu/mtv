@@ -6,12 +6,73 @@ from unittest.mock import patch
 
 import numpy as np
 from PIL import Image, ImageDraw
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog
 
 from image_motion import AnimatedSource, EFFECTS, FRAMES, Motion, MotionDialog, export_animated_webp, export_webp
 
 
 class MotionTests(unittest.TestCase):
+    def test_large_stars_have_cross_rays_and_twinkle_within_selection(self):
+        photo = Image.new("RGBA", (100, 100), (0, 0, 0, 128))
+        mask = Image.new("L", photo.size)
+        ImageDraw.Draw(mask).rectangle((20, 20, 80, 80), fill=255)
+        motion = Motion(photo, mask, "星空闪烁", 70)
+        self.assertGreaterEqual(len(motion.large_stars), 1)
+        self.assertLessEqual(len(motion.large_stars), 5)
+        for x, y, _, _, _ in motion.large_stars:
+            self.assertGreater(mask.getpixel((x, y)), 0)
+        motion.stars = []
+        motion.large_stars = [(50, 50, 0, 1, 1)]
+
+        bright = motion.frame(0)
+        self.assertGreater(bright.getpixel((54, 50))[0], bright.getpixel((54, 54))[0])
+        self.assertGreater(bright.getpixel((50, 54))[0], bright.getpixel((54, 54))[0])
+        self.assertEqual(bright.getpixel((50, 50))[3], 128)
+        np.testing.assert_array_equal(motion.frame(FRAMES // 2), photo)
+        np.testing.assert_array_equal(motion.frame(FRAMES), bright)
+        np.testing.assert_array_equal(np.asarray(bright)[np.asarray(mask) == 0],
+                                      np.asarray(photo)[np.asarray(mask) == 0])
+
+    def test_zoom_preserves_full_resolution_mask_and_brush_coordinates(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        dialog = MotionDialog(None)
+        dialog.resize(800, 600)
+        dialog.canvas.load(Image.new("RGBA", (1200, 800), "black"))
+        dialog.canvas.radius = 2
+        dialog.show()
+        app.processEvents()
+
+        self.assertEqual(dialog.canvas.mask.size, (1200, 800))
+        QTest.mouseClick(dialog.canvas, Qt.MouseButton.LeftButton, pos=QPoint(210, 105))
+        self.assertEqual(dialog.canvas.mask.getpixel((400, 200)), 255)
+        before = dialog.canvas.mask.tobytes()
+        dialog.zoom.setValue(200)
+        app.processEvents()
+        self.assertEqual(dialog.canvas.mask.tobytes(), before)
+        self.assertGreater(dialog.scroll.horizontalScrollBar().maximum(), 0)
+        self.assertGreater(dialog.scroll.verticalScrollBar().maximum(), 0)
+        dialog.canvas.erase = True
+        QTest.mouseClick(dialog.canvas, Qt.MouseButton.LeftButton, pos=QPoint(420, 210))
+        self.assertEqual(dialog.canvas.mask.getpixel((400, 200)), 0)
+        self.assertEqual(dialog.canvas.mask.getpixel((397, 200)), 255)
+        horizontal = dialog.scroll.horizontalScrollBar()
+        vertical = dialog.scroll.verticalScrollBar()
+        horizontal.setValue(round(horizontal.maximum() * 0.7))
+        vertical.setValue(round(vertical.maximum() * 0.3))
+        viewport = dialog.scroll.viewport()
+        center = ((horizontal.value() + viewport.width() / 2) / dialog.canvas.width(),
+                  (vertical.value() + viewport.height() / 2) / dialog.canvas.height())
+        dialog.zoom.setValue(400)
+        app.processEvents()
+        self.assertAlmostEqual((horizontal.value() + viewport.width() / 2) / dialog.canvas.width(),
+                               center[0], delta=0.01)
+        self.assertAlmostEqual((vertical.value() + viewport.height() / 2) / dialog.canvas.height(),
+                               center[1], delta=0.01)
+        dialog.reject()
+
     def test_new_effects_move_different_regions_and_follow_strength(self):
         rng = np.random.default_rng(42)
         pixels = rng.integers(10, 246, (200, 200, 4), dtype=np.uint8)
@@ -45,6 +106,7 @@ class MotionTests(unittest.TestCase):
             ImageDraw.Draw(mask).rectangle((20, 20, 80, 80), fill=255)
             motion = Motion(first, mask, "星空闪烁", 70)
             motion.stars = [(50, 50, 0, 1)]
+            motion.large_stars = []
             source = AnimatedSource(source_path, first.size)
 
             export_animated_webp(motion, source, output_path)
@@ -111,6 +173,9 @@ class MotionTests(unittest.TestCase):
             dialog.preview()
             self.assertTrue(dialog.timer.isActive())
             self.assertFalse(dialog.canvas.editing)
+            dialog.zoom.setValue(200)
+            self.assertTrue(dialog.timer.isActive())
+            self.assertEqual(dialog.canvas.size().toTuple(), (60, 60))
             dialog.stop_preview()
             self.assertTrue(dialog.canvas.editing)
             dialog.reject()
@@ -121,6 +186,7 @@ class MotionTests(unittest.TestCase):
         mask = Image.new("L", photo.size, 255)
         animation = Motion(photo, mask, "星空闪烁", 70)
         animation.stars = [(50, 50, 0, 1)]
+        animation.large_stars = []
 
         bright = animation.frame(0).getpixel((50, 50))
         dark = animation.frame(FRAMES // 2).getpixel((50, 50))
@@ -131,6 +197,7 @@ class MotionTests(unittest.TestCase):
 
         weaker = Motion(photo, mask, "星空闪烁", 35)
         weaker.stars = animation.stars
+        weaker.large_stars = []
         self.assertLess(weaker.frame(0).getpixel((50, 50))[0], bright[0])
 
     def test_mask_and_loop_for_each_effect(self):

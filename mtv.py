@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unicodedata
 from pathlib import Path
@@ -18,6 +19,11 @@ def lyrics(text):
 
 
 def tool(name):
+    if getattr(sys, "frozen", False):
+        path = Path(sys._MEIPASS, "bin", name + ".exe")
+        if not path.is_file():
+            raise FileNotFoundError(f"程序缺少 {name}，请重新解压完整发布包")
+        return str(path)
     path = shutil.which(name) or Path(os.environ["LOCALAPPDATA"], "Microsoft", "WinGet", "Links", name + ".exe")
     if not Path(path).is_file():
         raise FileNotFoundError(name + " 未安装")
@@ -61,7 +67,8 @@ def align(audio, text):
     lines = lyrics(Path(text).read_text(encoding="utf-8-sig"))
     if not lines:
         raise ValueError("歌词为空")
-    proc = Wav2Vec2Processor.from_pretrained(MODEL, local_files_only=True)
+    model_path = str(Path(sys._MEIPASS, "model")) if getattr(sys, "frozen", False) else MODEL
+    proc = Wav2Vec2Processor.from_pretrained(model_path, local_files_only=True)
     vocab = proc.tokenizer.get_vocab()
     def acoustic_text(line):
         # Mandarin vocalises are sometimes written phonetically in Latin letters.
@@ -76,7 +83,7 @@ def align(audio, text):
     index = {v: i for i, v in enumerate(ids)}
     tokens = [index[v] for group in groups for v in group]
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = Wav2Vec2ForCTC.from_pretrained(MODEL, local_files_only=True).eval().to(device)
+    model = Wav2Vec2ForCTC.from_pretrained(model_path, local_files_only=True).eval().to(device)
     data = subprocess.check_output([tool("ffmpeg"), "-v", "error", "-i", audio, "-vn",
                                     "-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
     wave = np.frombuffer(data, dtype="<f4")
@@ -115,16 +122,39 @@ def validate(rows, length):
         last = end
 
 
-def save_csv(path, rows):
+def save_csv(path, rows, images=None, initial_image=None):
+    if images is not None and len(images) != len(rows):
+        raise ValueError("图片切换数量与歌词行数不一致")
+    base = Path(path).resolve().parent
+    def relative_image(image):
+        image = Path(image).resolve() if image else None
+        return os.path.relpath(image, base) if image and image.drive.lower() == base.drive.lower() else image or ""
     with open(path, "w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["start", "end", "lyric"])
-        writer.writerows(rows)
+        if images is not None and any(images):
+            writer.writerow(["start", "end", "lyric", "image", "initial_image"])
+            for index, (row, image) in enumerate(zip(rows, images)):
+                writer.writerow([*row, relative_image(image), relative_image(initial_image) if index == 0 else ""])
+        else:
+            writer.writerow(["start", "end", "lyric"])
+            writer.writerows(rows)
 
 
-def load_csv(path):
+def load_csv(path, *, with_images=False):
+    base = Path(path).resolve().parent
     with open(path, encoding="utf-8-sig", newline="") as f:
-        return [(float(r["start"]), float(r["end"]), r["lyric"]) for r in csv.DictReader(f)]
+        records = list(csv.DictReader(f))
+    rows = [(float(r["start"]), float(r["end"]), r["lyric"]) for r in records]
+    if with_images:
+        if any(r.get("image", "") is None or r.get("initial_image", "") is None for r in records):
+            raise ValueError("时间轴图片列格式错误")
+        images = [(base / r["image"]).resolve() if r.get("image", "").strip() else None for r in records]
+        initial = [r.get("initial_image", "") for r in records]
+        if any(value.strip() for value in initial[1:]):
+            raise ValueError("首张图片只能在时间轴第一行指定")
+        first = (base / initial[0]).resolve() if initial and initial[0].strip() else None
+        return rows, images, first
+    return rows
 
 
 def stamp(seconds):
@@ -153,6 +183,18 @@ def display_text(text):
     return "".join(result)
 
 
+def opening_text(title, subtitle, author):
+    lines = [f'<font size="{size}">{clean}</font>'
+             for text, size in ((title, 22), (subtitle, 8))
+             if (clean := display_text(text.strip())).strip()]
+    if (clean_author := display_text(author.strip())).strip():
+        if lines:
+            # Nonbreaking spaces preserve empty lines when FFmpeg parses SRT.
+            lines.extend(["\u00a0", "\u00a0"])
+        lines.append(f'<font size="10">{clean_author}</font>')
+    return "\n".join(lines)
+
+
 MOTIONS = {"缓慢推近": "1+0.07*on/{n}", "缓慢拉远": "1.07-0.07*on/{n}", "静止": "1"}
 TRANSITIONS = {"直接切换": None, "交叉淡化": "fade", "向左擦除": "wipeleft"}
 TONES = {"原色": None, "暖色": "colorbalance=rm=.06:bm=-.05", "黑白": "hue=s=0"}
@@ -160,7 +202,8 @@ TEXT_EFFECTS = ("无动画", "淡入淡出")
 
 
 def render(audio, images, rows, output, *, title="", subtitle="", author="",
-           motion="缓慢推近", transition="直接切换", tone="原色", text_effect="无动画"):
+           motion="缓慢推近", transition="直接切换", tone="原色", text_effect="无动画",
+           image_changes=None):
     import math
 
     audio, output = Path(audio).resolve(), Path(output).resolve()
@@ -168,15 +211,41 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
     validate(rows, length)
     if not images:
         raise ValueError("请至少选择一张图片")
+    images = [Path(image).resolve() for image in images]
     ffmpeg = tool("ffmpeg")
     fps = 25
     total = math.ceil(length * fps)
-    if total < len(images):
-        raise ValueError("歌曲太短，无法显示所有图片")
+    if image_changes:
+        pictures, starts = [images[0]], [0]
+        previous_time = -1
+        for start, image in image_changes:
+            image = Path(image).resolve()
+            if not math.isfinite(start) or not (0 <= start < length and previous_time < start):
+                raise ValueError("图片开始时间必须按顺序排列并位于歌曲内")
+            if image not in images:
+                raise ValueError(f"图片不在已选素材中：{image}")
+            frame = math.ceil(start * fps - 1e-9)
+            if frame >= total:
+                raise ValueError("图片开始时间过于接近歌曲结尾")
+            if frame == 0 and len(starts) == 1:
+                pictures[0] = image
+            elif frame <= starts[-1]:
+                raise ValueError("图片切换间隔过短，无法在视频帧中区分")
+            else:
+                pictures.append(image)
+                starts.append(frame)
+            previous_time = start
+    else:
+        if total < len(images):
+            raise ValueError("歌曲太短，无法显示所有图片")
+        pictures = images
+        starts = [total * i // len(pictures) for i in range(len(pictures))]
+    ends = starts[1:] + [total]
+    lengths = [end - start for start, end in zip(starts, ends)]
     zoom, blend, grade = MOTIONS[motion], TRANSITIONS[transition], TONES[tone]
     if text_effect not in TEXT_EFFECTS:
         raise ValueError(f"不支持的文字特效：{text_effect}")
-    overlap = min(fps, total // len(images)) if blend and len(images) > 1 else 0
+    overlap = min(2 * fps, min(lengths)) if blend and len(pictures) > 1 else 0
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         folder = Path(temp)
         def run(*args):
@@ -186,9 +255,7 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
         if cues:
             subtitle_file(folder / "lyrics.srt", cues)
             filters.append("subtitles=lyrics.srt:force_style='FontName=KaiTi,FontSize=14,MarginV=40,Outline=1'")
-        opening = "\n".join(f'<font size="{size}">{clean}</font>'
-                            for text, size in ((title, 22), (subtitle, 8), (author, 10))
-                            if (clean := display_text(text.strip())).strip())
+        opening = opening_text(title, subtitle, author)
         if opening:
             subtitle_file(folder / "opening.srt", [(0, min(10, length), opening)])
             opening_file = "opening.srt"
@@ -208,9 +275,9 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
             # libass style overrides use SSA alignment (10 = middle center).
             filters.append(f"subtitles={opening_file}:force_style='FontName=KaiTi,FontSize=18,Alignment=10,Outline=1'")
         clips = []
-        for i, image in enumerate(images):
-            n = total * (i + 1) // len(images) - total * i // len(images)
-            if i < len(images) - 1:
+        for i, image in enumerate(pictures):
+            n = lengths[i]
+            if i < len(pictures) - 1:
                 n += overlap
             name = f"clip{i}.mp4"
             clips.append(name)
@@ -239,7 +306,7 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
             graph = []
             prev = "[0:v]"
             for i in range(1, len(clips)):
-                offset = (total * i // len(clips)) / fps
+                offset = starts[i] / fps
                 graph.append(f"{prev}[{i}:v]xfade=transition={blend}:duration={overlap/fps}:offset={offset}[x{i}]")
                 prev = f"[x{i}]"
             graph.append(f"{prev}{post}[out]")

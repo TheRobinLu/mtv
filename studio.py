@@ -6,17 +6,17 @@ from pathlib import Path
 
 from PySide6.QtCore import QIODevice, QSaveFile, QSettings, Qt, QThread, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QMenuBar, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
-from appearance import apply_theme, icon
+from appearance import app_icon, apply_theme, icon
 from image_motion import MotionDialog
 from mtv import MOTIONS, TEXT_EFFECTS, TONES, TRANSITIONS, align, duration, load_csv, render, save_csv, validate
 
-ROOT = Path(__file__).resolve().parent
+ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 PROJECT_FILTER = "MTV 项目 (*.json)"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 
 
 class Job(QThread):
@@ -40,13 +40,11 @@ class Studio(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("MTV Studio")
-        self.setWindowIcon(icon("music"))
+        self.setWindowIcon(app_icon())
         self.resize(880, 600)
         self.job = None
-        song_dir = ROOT if (ROOT / "相逢.mp3").is_file() else ROOT / "asset" / "meet"
-        self.audio = song_dir / "相逢.mp3"
-        self.text = song_dir / "lyric.txt"
-        self.images = sorted(song_dir.glob("meet*.jpg"))
+        self.audio = self.text = None
+        self.images = []
         self.player = QMediaPlayer(self)
         self.speaker = QAudioOutput(self)
         self.player.setAudioOutput(self.speaker)
@@ -74,7 +72,7 @@ class Studio(QWidget):
         opening = QGroupBox("片头字幕（视频开头 10 秒）")
         layout.addWidget(opening)
         credits = QHBoxLayout(opening)
-        self.title = QLineEdit(self.audio.stem)
+        self.title = QLineEdit()
         self.subtitle = QLineEdit()
         self.author = QLineEdit()
         for label, field, glyph in [("歌名", self.title, "music"), ("副标题", self.subtitle, "title"),
@@ -102,12 +100,15 @@ class Studio(QWidget):
             pair.addWidget(box, 1)
             bar.addLayout(pair, 1)
             self.effect_boxes[key] = box
-        self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["开始（秒）", "结束（秒）", "歌词"])
-        for i, glyph in enumerate(("clock", "clock", "text")):
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["开始（秒）", "结束（秒）", "歌词", "图片"])
+        for i, glyph in enumerate(("clock", "clock", "text", "image")):
             self.table.horizontalHeaderItem(i).setIcon(icon(glyph))
+        self.table.horizontalHeaderItem(3).setToolTip(
+            "选择图片后从该行歌词开始切换；... 表示同上，首个切换前显示首张；全部为 ... 时平均切换。")
         self.table.setAlternatingRowColors(True)
-        self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(3, 180)
         for buttons in [
             [("选音乐", "music", lambda: self.pick("audio", "Audio (*.mp3 *.wav)")),
              ("选歌词", "text", lambda: self.pick("text", "Lyrics (*.txt)")),
@@ -126,8 +127,6 @@ class Studio(QWidget):
         self.status = QLabel("双击单元格可修改歌词与时间。")
         layout.addWidget(self.status)
         self.refresh()
-        if (ROOT / "timeline.csv").is_file() and self.audio.is_file():
-            self.read_rows(ROOT / "timeline.csv")
         self.saved_state = self.project_data(ROOT)
 
     def show_about(self):
@@ -143,13 +142,17 @@ class Studio(QWidget):
             if path is None:
                 return None
             return os.path.relpath(path, base) if path.drive.lower() == base.drive.lower() else str(path)
-        return {
+        data = {
             "version": 1, "audio": asset(self.audio), "lyrics": asset(self.text),
             "images": [asset(p) for p in self.images],
             "title": self.title.text(), "subtitle": self.subtitle.text(), "author": self.author.text(),
             "effects": {k: b.currentText() for k, b in self.effect_boxes.items()},
             "timeline": [[self.table.item(i, j).text() for j in range(3)] for i in range(self.table.rowCount())],
         }
+        selected = self.image_selections()
+        if any(selected):
+            data["image_cues"] = [asset(p) for p in selected]
+        return data
 
     def remember(self, path):
         paths = self.settings.value("recent", [], type=list)
@@ -240,6 +243,12 @@ class Studio(QWidget):
                 for row in d["timeline"]
             ):
                 raise ValueError("时间轴格式错误")
+            cues = d.get("image_cues", [None] * len(d["timeline"]))
+            if not isinstance(cues, list) or len(cues) != len(d["timeline"]):
+                raise ValueError("图片切换格式错误")
+            cues = [None if cue is None else asset(cue) for cue in cues]
+            if any(cue is not None and cue not in images for cue in cues):
+                raise ValueError("时间轴图片不在素材列表中")
             missing = [str(p) for p in (audio, text, *images) if p and not p.is_file()]
         except (ValueError, OSError, KeyError) as exc:
             return self.error(f"无法打开项目：{exc}")
@@ -250,7 +259,7 @@ class Studio(QWidget):
             getattr(self, k).setText(d[k])
         for k, b in self.effect_boxes.items():
             b.setCurrentText(d["effects"][k])
-        self.fill(d["timeline"])
+        self.fill(d["timeline"], cues)
         self.refresh()
         self.mark_saved(path)
         self.status.setText(f"项目已打开：{path}")
@@ -264,6 +273,8 @@ class Studio(QWidget):
     def pick(self, field, pattern):
         path, _ = QFileDialog.getOpenFileName(self, "选择文件", str(ROOT), pattern)
         if path:
+            if not self.confirm_replace_image_cues():
+                return
             setattr(self, field, Path(path))
             if field == "audio":
                 self.title.setText(self.audio.stem)
@@ -276,19 +287,63 @@ class Studio(QWidget):
         paths, _ = QFileDialog.getOpenFileNames(self, "选择图片（按文件名排序）", str(ROOT),
                                                 "图片 (*.jpg *.jpeg *.png *.webp)")
         if paths:
-            self.images = sorted(map(Path, paths))
+            images = sorted(Path(path).resolve() for path in paths)
+            selected = self.image_selections()
+            if any(image is not None and image not in images for image in selected):
+                if QMessageBox.question(self, "更换图片", "更换图片将清除不在新素材列表中的时间轴选择，是否继续？",
+                                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                        QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                    return
+            self.images = images
+            for i, image in enumerate(selected):
+                self.set_image_options(self.table.cellWidget(i, 3), image if image in images else None)
             self.refresh()
 
     def error(self, msg):
         self.status.setText("操作未完成")
         QMessageBox.warning(self, "MTV", str(msg))
 
-    def fill(self, rows):
+    def set_image_options(self, box, selected=None):
+        box.clear()
+        box.addItem("...", None)
+        names = [image.name for image in self.images]
+        for image in self.images:
+            label = str(image) if names.count(image.name) > 1 else image.name
+            box.addItem(label, str(image.resolve()))
+            box.setItemData(box.count() - 1, str(image), Qt.ItemDataRole.ToolTipRole)
+        if selected is not None:
+            index = box.findData(str(selected.resolve()))
+            if index < 0:
+                raise ValueError(f"时间轴图片不在素材列表中：{selected}")
+            box.setCurrentIndex(index)
+
+    def image_selections(self):
+        selected = []
+        for i in range(self.table.rowCount()):
+            value = self.table.cellWidget(i, 3).currentData()
+            selected.append(Path(value) if value else None)
+        return selected
+
+    def confirm_replace_image_cues(self):
+        if not any(self.image_selections()):
+            return True
+        return QMessageBox.question(self, "替换时间轴", "此操作将清除当前时间轴的图片选择，是否继续？",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+
+    def fill(self, rows, images=None):
+        images = [None] * len(rows) if images is None else images
+        if len(images) != len(rows):
+            raise ValueError("图片切换数量与歌词行数不一致")
         self.table.setRowCount(len(rows))
         for i, row in enumerate(rows):
             for j, value in enumerate(row):
                 self.table.setItem(i, j, QTableWidgetItem(str(value)))
-        self.status.setText(f"{len(rows)} 行歌词；建议试听后校正。")
+            box = QComboBox()
+            box.setToolTip("选择图片从此行开始切换；... 表示同上，全部为 ... 时平均切换。")
+            self.set_image_options(box, images[i])
+            self.table.setCellWidget(i, 3, box)
+        self.status.setText(f"{len(rows)} 行歌词；图片从所选行开始切换，... 表示同上；全部为 ... 时平均切换。")
 
     def rows(self):
         if not self.audio or not self.audio.is_file():
@@ -317,6 +372,8 @@ class Studio(QWidget):
     def auto(self):
         if not self.audio or not self.text or not self.audio.is_file() or not self.text.is_file():
             return self.error("请先选择有效的音乐和歌词文件")
+        if not self.confirm_replace_image_cues():
+            return
         self.run_job("正在本机对齐…", lambda: align(self.audio, self.text), self.fill)
 
     def listen(self):
@@ -333,9 +390,20 @@ class Studio(QWidget):
         if not self.audio or not self.audio.is_file():
             return self.error("请先选择有效的音乐文件")
         try:
-            rows = load_csv(path)
+            rows, images, first_image = load_csv(path, with_images=True)
             validate(rows, duration(self.audio))
-            self.fill(rows)
+            if not self.confirm_replace_image_cues():
+                return
+            if first_image is not None:
+                self.images = [first_image] + [image for image in self.images if image != first_image]
+            for image in images:
+                if image is not None and image not in self.images:
+                    self.images.append(image)
+            self.fill(rows, images)
+            self.refresh()
+            missing = [str(image) for image in [first_image, *images] if image is not None and not image.is_file()]
+            if missing:
+                QMessageBox.warning(self, "素材缺失", "请将以下素材放回原位置：\n" + "\n".join(dict.fromkeys(missing)))
         except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
             self.error(exc)
 
@@ -348,7 +416,7 @@ class Studio(QWidget):
         path, _ = QFileDialog.getSaveFileName(self, "保存时间轴", str(ROOT / "timeline.csv"), "CSV (*.csv)")
         if path:
             try:
-                save_csv(path, self.rows())
+                save_csv(path, self.rows(), self.image_selections(), self.images[0] if self.images else None)
                 self.status.setText(f"已保存：{path}")
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
                 self.error(exc)
@@ -358,19 +426,25 @@ class Studio(QWidget):
         if path:
             try:
                 rows = self.rows()
+                image_changes = [(row[0], image) for row, image in zip(rows, self.image_selections()) if image]
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
                 return self.error(exc)
             credits = dict(title=self.title.text(), subtitle=self.subtitle.text(), author=self.author.text())
             effects = {key: box.currentText() for key, box in self.effect_boxes.items()}
             self.run_job("正在生成竖屏视频…",
-                         lambda: render(self.audio, self.images, rows, path, **credits, **effects),
+                         lambda: render(self.audio, self.images, rows, path, image_changes=image_changes, **credits, **effects),
                          lambda _: self.status.setText(f"已导出：{path}"))
 
 
-if __name__ == "__main__":
+def main():
     QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
     app = QApplication(sys.argv)
+    app.setWindowIcon(app_icon())
     apply_theme(app)
     window = MotionDialog(Job) if "--image-motion" in sys.argv else Studio()
     window.show()
-    sys.exit(app.exec())
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

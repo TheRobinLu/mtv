@@ -6,10 +6,107 @@ from unittest.mock import patch
 
 import numpy as np
 
-from mtv import ctc_spans, display_text, duration, lyrics, render, subtitle_file, tool, validate
+from mtv import ctc_spans, display_text, duration, load_csv, lyrics, opening_text, render, save_csv, subtitle_file, tool, validate
 
 
 class TimelineTests(unittest.TestCase):
+    def test_opening_spacing_with_missing_fields(self):
+        gap = "\n\u00a0\n\u00a0\n"
+        self.assertEqual(opening_text("Title", "", "Author"),
+                         '<font size="22">Title</font>' + gap + '<font size="10">Author</font>')
+        self.assertEqual(opening_text("", "Subtitle", "Author"),
+                         '<font size="8">Subtitle</font>' + gap + '<font size="10">Author</font>')
+        self.assertEqual(opening_text("", "", "Author"), '<font size="10">Author</font>')
+        self.assertEqual(opening_text("Title", "Subtitle", ""),
+                         '<font size="22">Title</font>\n<font size="8">Subtitle</font>')
+
+    def test_transitions_last_two_seconds_when_images_are_long_enough(self):
+        ffmpeg = tool("ffmpeg")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio = root / "audio.wav"
+            def ff(*args):
+                return subprocess.check_output([ffmpeg, "-v", "error", *args])
+            ff("-f", "lavfi", "-i", "anullsrc", "-t", "6", str(audio))
+            images = []
+            for color in ("red", "blue"):
+                image = root / (color + ".png")
+                ff("-f", "lavfi", "-i", "color=" + color, "-frames:v", "1", str(image))
+                images.append(image)
+            for transition in ("交叉淡化", "向左擦除"):
+                with self.subTest(transition=transition):
+                    video = root / "output.mp4"
+                    render(audio, images, [(0, 1, "歌词")], video,
+                           motion="静止", transition=transition)
+                    def pixel(x):
+                        raw = ff("-ss", "4.1", "-i", str(video), "-frames:v", "1",
+                                 "-vf", f"crop=2:2:{x}:100", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+                        return np.frombuffer(raw, np.uint8).reshape(-1, 3)[0]
+                    if transition == "交叉淡化":
+                        color = pixel(100)
+                        self.assertGreater(color[0], 40)
+                        self.assertGreater(color[2], 100)
+                    else:
+                        left, right = pixel(100), pixel(980)
+                        self.assertTrue((left[0] > 200 and right[2] > 200) or
+                                        (right[0] > 200 and left[2] > 200))
+
+    def test_timeline_csv_round_trip_and_legacy_format(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            path = folder / "timeline.csv"
+            image = folder / "images" / "图,一.png"
+            first = folder / "images" / "first.png"
+            rows = [(0.5, 1.2, "第一行"), (2, 3, "第二行")]
+            save_csv(path, rows, [image, None], first)
+            self.assertEqual(load_csv(path), rows)
+            self.assertEqual(load_csv(path, with_images=True), (rows, [image, None], first))
+            self.assertIn("image", path.read_text(encoding="utf-8-sig").splitlines()[0])
+            save_csv(path, rows)
+            self.assertEqual(load_csv(path, with_images=True), (rows, [None, None], None))
+            self.assertNotIn("image", path.read_text(encoding="utf-8-sig").splitlines()[0])
+
+    def test_image_changes_follow_lyric_start_times(self):
+        ffmpeg = tool("ffmpeg")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio = root / "audio.wav"
+            def ff(*args):
+                return subprocess.check_output([ffmpeg, "-v", "error", *args])
+            ff("-f", "lavfi", "-i", "anullsrc", "-t", "3", str(audio))
+            images = []
+            for color in ("red", "green", "blue"):
+                image = root / (color + ".png")
+                ff("-f", "lavfi", "-i", "color=" + color, "-frames:v", "1", str(image))
+                images.append(image)
+            rows = [(0.8, 1.2, "第一行"), (2, 2.6, "第二行")]
+            changes = [(rows[0][0], images[1]), (rows[1][0], images[2])]
+            for transition in ("直接切换", "交叉淡化"):
+                with self.subTest(transition=transition):
+                    video = root / "output.mp4"
+                    render(audio, images, rows, video, motion="静止", transition=transition,
+                           image_changes=changes)
+                    raw = ff("-i", str(video), "-vf", "crop=2:2:10:10", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+                    rgb = np.frombuffer(raw, np.uint8).reshape(-1, 4, 3)[:, 0]
+                    self.assertEqual(len(rgb), 75)
+                    self.assertGreater(rgb[3, 0], 200)
+                    self.assertGreater(rgb[43, 1], 100)
+                    self.assertGreater(rgb[73, 2], 200)
+                    if transition == "直接切换":
+                        self.assertGreater(rgb[19, 0], 200)
+                        self.assertGreater(rgb[20, 1], 100)
+                        self.assertGreater(rgb[49, 1], 100)
+                        self.assertGreater(rgb[50, 2], 200)
+
+    def test_invalid_image_change_times_are_rejected(self):
+        audio, image = Path("audio.wav"), Path("image.png").resolve()
+        rows = [(0, 1, "歌词")]
+        with patch("mtv.duration", return_value=3):
+            for changes in [[(-0.1, image)], [(0.03, image), (0.04, image)],
+                            [(1, image), (0.5, image)], [(3, image)]]:
+                with self.subTest(changes=changes), self.assertRaises(ValueError):
+                    render(audio, [image], rows, "out.mp4", image_changes=changes)
+
     def test_opening_subtitle_size_with_and_without_fade(self):
         ffmpeg = tool("ffmpeg")
         with tempfile.TemporaryDirectory() as temp:
@@ -20,14 +117,23 @@ class TimelineTests(unittest.TestCase):
             subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=black:s=64x64",
                             "-frames:v", "1", str(image)], check=True)
             for effect in ("无动画", "淡入淡出"):
-                with self.subTest(effect=effect), patch("mtv.subtitle_file", wraps=subtitle_file) as write:
+                converted = []
+                def write_subtitles(path, cues):
+                    subtitle_file(path, cues)
+                    if path.name == "opening.srt":
+                        result = subprocess.check_output([ffmpeg, "-v", "error", "-i", str(path),
+                                                          "-f", "ass", "-"])
+                        converted.append(result.decode("utf-8-sig"))
+                with self.subTest(effect=effect), patch("mtv.subtitle_file", side_effect=write_subtitles) as write:
                     render(audio, [image], [(0.8, 1, "Lyric")], root / "out.mp4", title="Title",
                            subtitle="Subtitle", author="Author", text_effect=effect)
                     opening = next(call.args[1] for call in write.call_args_list
                                    if call.args[0].name == "opening.srt")
                     self.assertEqual(opening[0][2], '<font size="22">Title</font>\n'
                                                    '<font size="8">Subtitle</font>\n'
+                                                   '\u00a0\n\u00a0\n'
                                                    '<font size="10">Author</font>')
+                    self.assertIn(r"\N" + "\u00a0" + r"\N" + "\u00a0" + r"\N", converted[0])
 
     def test_display_replaces_each_punctuation_mark_without_changing_line_breaks(self):
         self.assertEqual(display_text("相逢，别离……\nHi! 再见..."), "相逢 别离  \nHi  再见   ")
