@@ -1,0 +1,10 @@
+test_blended_render_preserves_length_and_fades_only_the_title (test_mtv.TimelineTests.test_blended_render_preserves_length_and_fades_only_the_title) ... ok
+test_display_replaces_each_punctuation_mark_without_changing_line_breaks (test_mtv.TimelineTests.test_display_replaces_each_punctuation_mark_without_changing_line_breaks) ... ok
+test_overlapping_edit_is_rejected (test_mtv.TimelineTests.test_overlapping_edit_is_rejected) ... ok
+test_repeated_characters_require_separate_emissions (test_mtv.TimelineTests.test_repeated_characters_require_separate_emissions) ... ok
+test_skip_directions_but_keep_repeats (test_mtv.TimelineTests.test_skip_directions_but_keep_repeats) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 4.281s
+
+OK

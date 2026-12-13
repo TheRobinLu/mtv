@@ -1,0 +1,450 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from PySide6.QtCore import QIODevice, QSaveFile, QSettings, Qt, QThread, QUrl, Signal
+from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
+                               QMenuBar, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
+                               QVBoxLayout, QWidget)
+
+from appearance import app_icon, apply_theme, icon
+from image_motion import MotionDialog
+from mtv import MOTIONS, TEXT_EFFECTS, TONES, TRANSITIONS, align, duration, load_csv, render, save_csv, validate
+
+ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+PROJECT_FILTER = "MTV 项目 (*.json)"
+APP_VERSION = "0.3.0"
+
+
+class Job(QThread):
+    result = Signal(object)
+    error = Signal(str)
+
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def run(self):
+        try:
+            result = self.fn()
+        except Exception as exc:
+            self.error.emit(f"{type(exc).__name__}: {exc}")
+        else:
+            self.result.emit(result)
+
+
+class Studio(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("MTV Studio")
+        self.setWindowIcon(app_icon())
+        self.resize(880, 600)
+        self.job = None
+        self.audio = self.text = None
+        self.images = []
+        self.player = QMediaPlayer(self)
+        self.speaker = QAudioOutput(self)
+        self.player.setAudioOutput(self.speaker)
+        self.player.errorOccurred.connect(lambda _, msg: self.error(msg))
+        layout = QVBoxLayout(self)
+        self.project_path = None
+        self.settings = QSettings("MTVStudio", "LyricStudio")
+        menubar = QMenuBar(self)
+        layout.setMenuBar(menubar)
+        menu = menubar.addMenu("文件")
+        menu.addAction(icon("new"), "新建", self.new_project, "Ctrl+N")
+        menu.addAction(icon("open"), "打开…", self.open_project, "Ctrl+O")
+        self.recent = menu.addMenu(icon("clock"), "最近")
+        self.recent.aboutToShow.connect(self.recent_menu)
+        menu.addAction(icon("save"), "保存", self.save_project, "Ctrl+S")
+        menu.addAction(icon("edit"), "另存为…", lambda: self.save_project(True), "Ctrl+Shift+S")
+        menu.addSeparator()
+        menu.addAction(icon("exit"), "退出", self.close, "Ctrl+Q")
+        tools_menu = menubar.addMenu("工具")
+        tools_menu.addAction(icon("motion"), "图片动效素材工坊…", self.open_motion_tool)
+        about_menu = menubar.addMenu("关于")
+        about_menu.addAction("关于 MTV Studio", self.show_about)
+        self.info = QLabel()
+        layout.addWidget(self.info)
+        opening = QGroupBox("片头字幕（视频开头 10 秒）")
+        layout.addWidget(opening)
+        credits = QHBoxLayout(opening)
+        self.title = QLineEdit()
+        self.subtitle = QLineEdit()
+        self.author = QLineEdit()
+        for label, field, glyph in [("歌名", self.title, "music"), ("副标题", self.subtitle, "title"),
+                                    ("作者", self.author, "author")]:
+            field.addAction(icon(glyph), QLineEdit.ActionPosition.LeadingPosition)
+            field.setPlaceholderText(f"输入{label}，留空不显示")
+            credits.addWidget(QLabel(label))
+            credits.addWidget(field, 1)
+        effects = QGroupBox("导出特效")
+        layout.addWidget(effects)
+        bar = QHBoxLayout(effects)
+        bar.setSpacing(20)
+        self.effect_boxes = {}
+        for key, label, options, glyph in [("motion", "运动", MOTIONS, "motion"), ("transition", "转场", TRANSITIONS, "transition"),
+                                           ("tone", "色调", TONES, "tone"), ("text_effect", "片头文字", TEXT_EFFECTS, "title")]:
+            box = QComboBox()
+            for option in options:
+                box.addItem(icon(glyph), option)
+            pair = QHBoxLayout()
+            pair.setSpacing(4)
+            caption = QLabel(label)
+            caption.setFixedWidth(caption.sizeHint().width())
+            caption.setBuddy(box)
+            pair.addWidget(caption)
+            pair.addWidget(box, 1)
+            bar.addLayout(pair, 1)
+            self.effect_boxes[key] = box
+        self.table = QTableWidget(0, 4)
+        self.table.setHorizontalHeaderLabels(["开始（秒）", "结束（秒）", "歌词", "图片"])
+        for i, glyph in enumerate(("clock", "clock", "text", "image")):
+            self.table.horizontalHeaderItem(i).setIcon(icon(glyph))
+        self.table.horizontalHeaderItem(3).setToolTip(
+            "选择图片后从该行歌词开始切换；... 表示同上，首个切换前显示首张；全部为 ... 时平均切换。")
+        self.table.setAlternatingRowColors(True)
+        self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(3, 180)
+        for buttons in [
+            [("选音乐", "music", lambda: self.pick("audio", "Audio (*.mp3 *.wav)")),
+             ("选歌词", "text", lambda: self.pick("text", "Lyrics (*.txt)")),
+             ("选图片", "image", self.pick_images), ("自动对齐", "align", self.auto)],
+            [("打开时间轴", "open", self.open_rows), ("保存时间轴", "save", self.save),
+             ("试听所选行", "play", self.listen), ("暂停", "pause", self.player.pause), ("导出 MP4", "export", self.export)]
+        ]:
+            bar = QHBoxLayout()
+            layout.addLayout(bar)
+            for label, glyph, fn in buttons:
+                btn = QPushButton(icon(glyph), label)
+                btn.setObjectName(glyph)
+                btn.clicked.connect(fn)
+                bar.addWidget(btn)
+        layout.addWidget(self.table)
+        self.status = QLabel("双击单元格可修改歌词与时间。")
+        layout.addWidget(self.status)
+        self.refresh()
+        self.saved_state = self.project_data(ROOT)
+
+    def show_about(self):
+        QMessageBox.about(self, "关于 MTV Studio",
+                          f"MTV Studio\n版本：{APP_VERSION}\n\n"
+                          "通过图片和歌曲制作MTV，支持图片动效，字幕和视频导出。\n\n贡献者：Robin")
+
+    def open_motion_tool(self):
+        MotionDialog(Job, self).exec()
+
+    def project_data(self, base):
+        def asset(path):
+            if path is None:
+                return None
+            return os.path.relpath(path, base) if path.drive.lower() == base.drive.lower() else str(path)
+        data = {
+            "version": 1, "audio": asset(self.audio), "lyrics": asset(self.text),
+            "images": [asset(p) for p in self.images],
+            "title": self.title.text(), "subtitle": self.subtitle.text(), "author": self.author.text(),
+            "effects": {k: b.currentText() for k, b in self.effect_boxes.items()},
+            "timeline": [[self.table.item(i, j).text() for j in range(3)] for i in range(self.table.rowCount())],
+        }
+        selected = self.image_selections()
+        if any(selected):
+            data["image_cues"] = [asset(p) for p in selected]
+        return data
+
+    def remember(self, path):
+        paths = self.settings.value("recent", [], type=list)
+        self.settings.setValue("recent", [str(path)] + [p for p in paths if p != str(path)][:9])
+
+    def recent_menu(self):
+        self.recent.clear()
+        for path in self.settings.value("recent", [], type=list):
+            self.recent.addAction(icon("file"), path, lambda checked=False, p=path: self.open_project(p))
+        if self.recent.isEmpty():
+            self.recent.addAction(icon("clock"), "暂无记录").setEnabled(False)
+
+    def mark_saved(self, path):
+        self.project_path = path
+        self.saved_state = self.project_data(ROOT)
+        self.setWindowTitle(f"{path.name if path else '未命名项目'} — MTV Studio")
+        if path:
+            self.remember(path)
+
+    def save_project(self, save_as=False):
+        path = self.project_path
+        if save_as or not path:
+            name, _ = QFileDialog.getSaveFileName(self, "保存项目", str(path or ROOT / "MTV项目.json"), PROJECT_FILTER)
+            if not name:
+                return False
+            path = Path(name).resolve()
+        try:
+            payload = json.dumps(self.project_data(path.parent), ensure_ascii=False, indent=2).encode("utf-8")
+            file = QSaveFile(str(path))
+            if not file.open(QIODevice.OpenModeFlag.WriteOnly) or file.write(payload) != len(payload) or not file.commit():
+                raise OSError(file.errorString())
+        except (ValueError, OSError) as exc:
+            self.error(exc)
+            return False
+        self.mark_saved(path)
+        self.status.setText(f"项目已保存：{path}")
+        return True
+
+    def can_replace(self):
+        if self.project_data(ROOT) == self.saved_state:
+            return True
+        btn = QMessageBox.StandardButton
+        choice = QMessageBox.question(self, "未保存的修改", "是否先保存当前项目？",
+                                      btn.Save | btn.Discard | btn.Cancel, btn.Save)
+        return choice == btn.Discard or (choice == btn.Save and self.save_project())
+
+    def new_project(self):
+        if not self.can_replace():
+            return
+        self.audio = self.text = None
+        self.images = []
+        for field in (self.title, self.subtitle, self.author):
+            field.clear()
+        for box in self.effect_boxes.values():
+            box.setCurrentIndex(0)
+        self.table.setRowCount(0)
+        self.refresh()
+        self.mark_saved(None)
+        self.status.setText("新项目：请选择音乐、歌词和图片。")
+
+    def open_project(self, name=None):
+        if not name:
+            name, _ = QFileDialog.getOpenFileName(self, "打开项目", str(ROOT), PROJECT_FILTER)
+        if not name:
+            return
+        path = Path(name).resolve()
+        try:
+            d = json.loads(path.read_text(encoding="utf-8-sig"))
+            if not isinstance(d, dict) or d.get("version") != 1:
+                raise ValueError("不支持的项目格式或版本")
+            def asset(s):
+                if not isinstance(s, str) or not s.strip():
+                    raise ValueError("无效的素材路径")
+                return (path.parent / s).resolve()
+            audio, text = [None if d[k] is None else asset(d[k]) for k in ("audio", "lyrics")]
+            if not isinstance(d["images"], list):
+                raise ValueError("图片列表格式错误")
+            images = [asset(s) for s in d["images"]]
+            if not all(isinstance(d[k], str) for k in ("title", "subtitle", "author")):
+                raise ValueError("片头文字格式错误")
+            if not isinstance(d["effects"], dict) or any(
+                not isinstance(d["effects"].get(k), str) or b.findText(d["effects"][k]) < 0
+                for k, b in self.effect_boxes.items()
+            ):
+                raise ValueError("项目包含不支持的特效")
+            if not isinstance(d["timeline"], list) or not all(
+                isinstance(row, list) and len(row) == 3 and all(isinstance(s, str) for s in row)
+                for row in d["timeline"]
+            ):
+                raise ValueError("时间轴格式错误")
+            cues = d.get("image_cues", [None] * len(d["timeline"]))
+            if not isinstance(cues, list) or len(cues) != len(d["timeline"]):
+                raise ValueError("图片切换格式错误")
+            cues = [None if cue is None else asset(cue) for cue in cues]
+            if any(cue is not None and cue not in images for cue in cues):
+                raise ValueError("时间轴图片不在素材列表中")
+            missing = [str(p) for p in (audio, text, *images) if p and not p.is_file()]
+        except (ValueError, OSError, KeyError) as exc:
+            return self.error(f"无法打开项目：{exc}")
+        if not self.can_replace():
+            return
+        self.audio, self.text, self.images = audio, text, images
+        for k in ("title", "subtitle", "author"):
+            getattr(self, k).setText(d[k])
+        for k, b in self.effect_boxes.items():
+            b.setCurrentText(d["effects"][k])
+        self.fill(d["timeline"], cues)
+        self.refresh()
+        self.mark_saved(path)
+        self.status.setText(f"项目已打开：{path}")
+        if missing:
+            QMessageBox.warning(self, "素材缺失", "请将以下素材放回原位置：\n" + "\n".join(missing))
+
+    def refresh(self):
+        self.info.setText(f"音乐：{self.audio.name if self.audio else '未选择'}    歌词：{self.text.name if self.text else '未选择'}    图片：{len(self.images)} 张")
+        self.player.setSource(QUrl.fromLocalFile(str(self.audio)) if self.audio and self.audio.is_file() else QUrl())
+
+    def pick(self, field, pattern):
+        path, _ = QFileDialog.getOpenFileName(self, "选择文件", str(ROOT), pattern)
+        if path:
+            if not self.confirm_replace_image_cues():
+                return
+            setattr(self, field, Path(path))
+            if field == "audio":
+                self.title.setText(self.audio.stem)
+                self.subtitle.clear()
+                self.author.clear()
+            self.table.setRowCount(0)
+            self.refresh()
+
+    def pick_images(self):
+        paths, _ = QFileDialog.getOpenFileNames(self, "选择图片（按文件名排序）", str(ROOT),
+                                                "图片 (*.jpg *.jpeg *.png *.webp)")
+        if paths:
+            images = sorted(Path(path).resolve() for path in paths)
+            selected = self.image_selections()
+            if any(image is not None and image not in images for image in selected):
+                if QMessageBox.question(self, "更换图片", "更换图片将清除不在新素材列表中的时间轴选择，是否继续？",
+                                        QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                        QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                    return
+            self.images = images
+            for i, image in enumerate(selected):
+                self.set_image_options(self.table.cellWidget(i, 3), image if image in images else None)
+            self.refresh()
+
+    def error(self, msg):
+        self.status.setText("操作未完成")
+        QMessageBox.warning(self, "MTV", str(msg))
+
+    def set_image_options(self, box, selected=None):
+        box.clear()
+        box.addItem("...", None)
+        names = [image.name for image in self.images]
+        for image in self.images:
+            label = str(image) if names.count(image.name) > 1 else image.name
+            box.addItem(label, str(image.resolve()))
+            box.setItemData(box.count() - 1, str(image), Qt.ItemDataRole.ToolTipRole)
+        if selected is not None:
+            index = box.findData(str(selected.resolve()))
+            if index < 0:
+                raise ValueError(f"时间轴图片不在素材列表中：{selected}")
+            box.setCurrentIndex(index)
+
+    def image_selections(self):
+        selected = []
+        for i in range(self.table.rowCount()):
+            value = self.table.cellWidget(i, 3).currentData()
+            selected.append(Path(value) if value else None)
+        return selected
+
+    def confirm_replace_image_cues(self):
+        if not any(self.image_selections()):
+            return True
+        return QMessageBox.question(self, "替换时间轴", "此操作将清除当前时间轴的图片选择，是否继续？",
+                                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                                    QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
+
+    def fill(self, rows, images=None):
+        images = [None] * len(rows) if images is None else images
+        if len(images) != len(rows):
+            raise ValueError("图片切换数量与歌词行数不一致")
+        self.table.setRowCount(len(rows))
+        for i, row in enumerate(rows):
+            for j, value in enumerate(row):
+                self.table.setItem(i, j, QTableWidgetItem(str(value)))
+            box = QComboBox()
+            box.setToolTip("选择图片从此行开始切换；... 表示同上，全部为 ... 时平均切换。")
+            self.set_image_options(box, images[i])
+            self.table.setCellWidget(i, 3, box)
+        self.status.setText(f"{len(rows)} 行歌词；图片从所选行开始切换，... 表示同上；全部为 ... 时平均切换。")
+
+    def rows(self):
+        if not self.audio or not self.audio.is_file():
+            raise ValueError("请先选择有效的音乐文件")
+        rows = [(float(self.table.item(i, 0).text()), float(self.table.item(i, 1).text()),
+                 self.table.item(i, 2).text()) for i in range(self.table.rowCount())]
+        validate(rows, duration(self.audio))
+        return rows
+
+    def run_job(self, msg, fn, done):
+        self.player.pause()
+        self.status.setText(msg)
+        self.setEnabled(False)
+        self.job = Job(fn)
+        self.job.result.connect(done)
+        self.job.error.connect(self.error)
+        self.job.finished.connect(lambda: self.setEnabled(True))
+        self.job.start()
+
+    def closeEvent(self, event):
+        if (self.job and self.job.isRunning()) or not self.can_replace():
+            event.ignore()
+        else:
+            event.accept()
+
+    def auto(self):
+        if not self.audio or not self.text or not self.audio.is_file() or not self.text.is_file():
+            return self.error("请先选择有效的音乐和歌词文件")
+        if not self.confirm_replace_image_cues():
+            return
+        self.run_job("正在本机对齐…", lambda: align(self.audio, self.text), self.fill)
+
+    def listen(self):
+        i = self.table.currentRow()
+        if i < 0:
+            return self.error("请先选择一行")
+        try:
+            self.player.setPosition(round(1000 * self.rows()[i][0]))
+            self.player.play()
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            self.error(exc)
+
+    def read_rows(self, path):
+        if not self.audio or not self.audio.is_file():
+            return self.error("请先选择有效的音乐文件")
+        try:
+            rows, images, first_image = load_csv(path, with_images=True)
+            validate(rows, duration(self.audio))
+            if not self.confirm_replace_image_cues():
+                return
+            if first_image is not None:
+                self.images = [first_image] + [image for image in self.images if image != first_image]
+            for image in images:
+                if image is not None and image not in self.images:
+                    self.images.append(image)
+            self.fill(rows, images)
+            self.refresh()
+            missing = [str(image) for image in [first_image, *images] if image is not None and not image.is_file()]
+            if missing:
+                QMessageBox.warning(self, "素材缺失", "请将以下素材放回原位置：\n" + "\n".join(dict.fromkeys(missing)))
+        except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+            self.error(exc)
+
+    def open_rows(self):
+        path, _ = QFileDialog.getOpenFileName(self, "打开时间轴", str(ROOT), "CSV (*.csv)")
+        if path:
+            self.read_rows(path)
+
+    def save(self):
+        path, _ = QFileDialog.getSaveFileName(self, "保存时间轴", str(ROOT / "timeline.csv"), "CSV (*.csv)")
+        if path:
+            try:
+                save_csv(path, self.rows(), self.image_selections(), self.images[0] if self.images else None)
+                self.status.setText(f"已保存：{path}")
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                self.error(exc)
+
+    def export(self):
+        path, _ = QFileDialog.getSaveFileName(self, "导出视频", str(ROOT / "MTV.mp4"), "MP4 (*.mp4)")
+        if path:
+            try:
+                rows = self.rows()
+                image_changes = [(row[0], image) for row, image in zip(rows, self.image_selections()) if image]
+            except (ValueError, OSError, subprocess.SubprocessError) as exc:
+                return self.error(exc)
+            credits = dict(title=self.title.text(), subtitle=self.subtitle.text(), author=self.author.text())
+            effects = {key: box.currentText() for key, box in self.effect_boxes.items()}
+            self.run_job("正在生成竖屏视频…",
+                         lambda: render(self.audio, self.images, rows, path, image_changes=image_changes, **credits, **effects),
+                         lambda _: self.status.setText(f"已导出：{path}"))
+
+
+def main():
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeDialogs)
+    app = QApplication(sys.argv)
+    app.setWindowIcon(app_icon())
+    apply_theme(app)
+    window = MotionDialog(Job) if "--image-motion" in sys.argv else Studio()
+    window.show()
+    return app.exec()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
