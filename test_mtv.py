@@ -10,6 +10,23 @@ from mtv import ctc_spans, display_text, duration, load_csv, lyrics, opening_tex
 
 
 class TimelineTests(unittest.TestCase):
+    def test_landscape_render_uses_16_by_9_dimensions(self):
+        ffmpeg = tool("ffmpeg")
+        ffprobe = tool("ffprobe")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio, image, video = root / "audio.wav", root / "image.png", root / "out.mp4"
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                            "-t", "1", str(audio)], check=True)
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=black:s=64x64",
+                            "-frames:v", "1", str(image)], check=True)
+            render(audio, [image], [(0.8, 1, "歌词")], video,
+                   motion="静止", aspect="横屏 16:9")
+            dimensions = subprocess.check_output(
+                [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                 "stream=width,height", "-of", "csv=s=x:p=0", str(video)], text=True).strip()
+            self.assertEqual(dimensions, "1920x1080")
+
     def test_opening_spacing_with_missing_fields(self):
         gap = "\n\u00a0\n\u00a0\n"
         self.assertEqual(opening_text("Title", "", "Author"),

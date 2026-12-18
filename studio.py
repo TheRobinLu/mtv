@@ -10,13 +10,14 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QGroupBox, 
                                QMenuBar, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
-from appearance import app_icon, apply_theme, icon
+from appearance import StatusLabel, app_icon, apply_theme, icon
+from asset_library import AssetLibrary
 from image_motion import MotionDialog
-from mtv import MOTIONS, TEXT_EFFECTS, TONES, TRANSITIONS, align, duration, load_csv, render, save_csv, validate
+from mtv import ASPECT_RATIOS, MOTIONS, TEXT_EFFECTS, TONES, TRANSITIONS, align, duration, load_csv, render, save_csv, validate
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 PROJECT_FILTER = "MTV 项目 (*.json)"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.4.0"
 
 
 class Job(QThread):
@@ -65,6 +66,7 @@ class Studio(QWidget):
         menu.addAction(icon("exit"), "退出", self.close, "Ctrl+Q")
         tools_menu = menubar.addMenu("工具")
         tools_menu.addAction(icon("motion"), "图片动效素材工坊…", self.open_motion_tool)
+        tools_menu.addAction(icon("image"), "素材库…", self.open_asset_library)
         about_menu = menubar.addMenu("关于")
         about_menu.addAction("关于 MTV Studio", self.show_about)
         self.info = QLabel()
@@ -86,7 +88,8 @@ class Studio(QWidget):
         bar = QHBoxLayout(effects)
         bar.setSpacing(20)
         self.effect_boxes = {}
-        for key, label, options, glyph in [("motion", "运动", MOTIONS, "motion"), ("transition", "转场", TRANSITIONS, "transition"),
+        for key, label, options, glyph in [("aspect", "画幅", ASPECT_RATIOS, "transition"),
+                                           ("motion", "运动", MOTIONS, "motion"), ("transition", "转场", TRANSITIONS, "transition"),
                                            ("tone", "色调", TONES, "tone"), ("text_effect", "片头文字", TEXT_EFFECTS, "title")]:
             box = QComboBox()
             for option in options:
@@ -124,7 +127,7 @@ class Studio(QWidget):
                 btn.clicked.connect(fn)
                 bar.addWidget(btn)
         layout.addWidget(self.table)
-        self.status = QLabel("双击单元格可修改歌词与时间。")
+        self.status = StatusLabel("双击单元格可修改歌词与时间。")
         layout.addWidget(self.status)
         self.refresh()
         self.saved_state = self.project_data(ROOT)
@@ -136,6 +139,9 @@ class Studio(QWidget):
 
     def open_motion_tool(self):
         MotionDialog(Job, self).exec()
+
+    def open_asset_library(self):
+        AssetLibrary(self.settings, self).exec()
 
     def project_data(self, base):
         def asset(path):
@@ -188,7 +194,7 @@ class Studio(QWidget):
             self.error(exc)
             return False
         self.mark_saved(path)
-        self.status.setText(f"项目已保存：{path}")
+        self.status.set_file("项目已保存：", path)
         return True
 
     def can_replace(self):
@@ -235,7 +241,7 @@ class Studio(QWidget):
                 raise ValueError("片头文字格式错误")
             if not isinstance(d["effects"], dict) or any(
                 not isinstance(d["effects"].get(k), str) or b.findText(d["effects"][k]) < 0
-                for k, b in self.effect_boxes.items()
+                for k, b in self.effect_boxes.items() if k != "aspect"
             ):
                 raise ValueError("项目包含不支持的特效")
             if not isinstance(d["timeline"], list) or not all(
@@ -258,11 +264,11 @@ class Studio(QWidget):
         for k in ("title", "subtitle", "author"):
             getattr(self, k).setText(d[k])
         for k, b in self.effect_boxes.items():
-            b.setCurrentText(d["effects"][k])
+            b.setCurrentText(d["effects"].get(k, b.itemText(0)))
         self.fill(d["timeline"], cues)
         self.refresh()
         self.mark_saved(path)
-        self.status.setText(f"项目已打开：{path}")
+        self.status.set_file("项目已打开：", path)
         if missing:
             QMessageBox.warning(self, "素材缺失", "请将以下素材放回原位置：\n" + "\n".join(missing))
 
@@ -417,7 +423,7 @@ class Studio(QWidget):
         if path:
             try:
                 save_csv(path, self.rows(), self.image_selections(), self.images[0] if self.images else None)
-                self.status.setText(f"已保存：{path}")
+                self.status.set_file("已保存：", path)
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
                 self.error(exc)
 
@@ -431,9 +437,9 @@ class Studio(QWidget):
                 return self.error(exc)
             credits = dict(title=self.title.text(), subtitle=self.subtitle.text(), author=self.author.text())
             effects = {key: box.currentText() for key, box in self.effect_boxes.items()}
-            self.run_job("正在生成竖屏视频…",
+            self.run_job("正在生成视频…",
                          lambda: render(self.audio, self.images, rows, path, image_changes=image_changes, **credits, **effects),
-                         lambda _: self.status.setText(f"已导出：{path}"))
+                         lambda _: self.status.set_file("已导出：", path))
 
 
 def main():

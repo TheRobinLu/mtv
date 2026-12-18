@@ -5,10 +5,23 @@ beside the executable. Python, FFmpeg and the speech model are included.
 
 Automatic lyric alignment uses a compatible NVIDIA GPU and driver when
 available. Otherwise it runs on the CPU, which can be considerably slower.
-An NVIDIA CUDA toolkit is not required on the target machine. Video encoding
-uses the CPU. The application does not require an internet connection.
+An NVIDIA CUDA toolkit is not required on the target machine.
+The image motion workshop prefers CUDA for effect rendering when available;
+uncheck the NVIDIA GPU option to use the CPU. The active device is shown in
+the workshop. WebP encoding still uses the CPU. Motion MP4 export uses NVIDIA
+NVENC when CUDA and the FFmpeg NVENC encoder are available, otherwise CPU
+encoding is indicated. GPU runtime or encoding errors are reported, not
+silently retried on the CPU. MP4 flattens transparency onto black and pads
+odd image dimensions to even dimensions. Animated sources retain their
+duration; static images produce a four-second clip. Main MTV video encoding
+is unchanged (CPU). The application does not require an internet connection.
 
 Projects and media are not included. Choose your own music, lyrics and images.
+The Tools > Asset Library window adds, previews and removes references to local
+images (including animated WebP), audio, video and lyric text. It stores paths
+in the application settings, not copies of the files. Removing a library entry
+never deletes its file. Moving a file leaves a missing entry until removed.
+Existing main-window import buttons continue to select files directly.
 
 Third-party components and license notices are in THIRD-PARTY.
 The bundled speech model is by Jonatas Grosman, Apache License 2.0:

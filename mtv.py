@@ -1,4 +1,4 @@
-"""Local Mandarin lyric alignment and portrait music video rendering."""
+"""Local Mandarin lyric alignment and music video rendering."""
 import csv
 import os
 import re
@@ -199,11 +199,12 @@ MOTIONS = {"缓慢推近": "1+0.07*on/{n}", "缓慢拉远": "1.07-0.07*on/{n}", 
 TRANSITIONS = {"直接切换": None, "交叉淡化": "fade", "向左擦除": "wipeleft"}
 TONES = {"原色": None, "暖色": "colorbalance=rm=.06:bm=-.05", "黑白": "hue=s=0"}
 TEXT_EFFECTS = ("无动画", "淡入淡出")
+ASPECT_RATIOS = {"竖屏 9:16": (1080, 1920), "横屏 16:9": (1920, 1080)}
 
 
 def render(audio, images, rows, output, *, title="", subtitle="", author="",
            motion="缓慢推近", transition="直接切换", tone="原色", text_effect="无动画",
-           image_changes=None):
+           aspect="竖屏 9:16", image_changes=None):
     import math
 
     audio, output = Path(audio).resolve(), Path(output).resolve()
@@ -245,6 +246,11 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
     zoom, blend, grade = MOTIONS[motion], TRANSITIONS[transition], TONES[tone]
     if text_effect not in TEXT_EFFECTS:
         raise ValueError(f"不支持的文字特效：{text_effect}")
+    try:
+        width, height = ASPECT_RATIOS[aspect]
+    except KeyError as exc:
+        raise ValueError(f"不支持的画幅：{aspect}") from exc
+    scaled_width, scaled_height = width * 4 // 3, height * 4 // 3
     overlap = min(2 * fps, min(lengths)) if blend and len(pictures) > 1 else 0
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         folder = Path(temp)
@@ -295,9 +301,10 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
                 run("-i", str(source), "-vf", f"fps={fps}", "-frames:v", str(n),
                     "-c:v", "ffv1", str(cycle))
                 source = cycle
-            vf = ("scale=1440:2560:force_original_aspect_ratio=increase,crop=1440:2560,"
+            vf = (f"scale={scaled_width}:{scaled_height}:force_original_aspect_ratio=increase,"
+                  f"crop={scaled_width}:{scaled_height},"
                   f"zoompan=z='{zoom.format(n=n)}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2'"
-                  f":d={1 if animated else n}:s=1080x1920:fps={fps},setsar=1")
+                  f":d={1 if animated else n}:s={width}x{height}:fps={fps},setsar=1")
             run(*(["-stream_loop", "-1"] if animated else []), "-i", str(source), "-vf", vf, "-frames:v", str(n),
                 "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", name)
         post = ",".join(filters) or "null"

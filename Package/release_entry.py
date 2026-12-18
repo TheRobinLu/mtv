@@ -14,7 +14,7 @@ def self_test():
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
-    from image_motion import Motion, export_webp
+    from image_motion import Motion, export_mp4, export_webp, motion_device, mp4_encoder
     from mtv import align, duration, render, tool
     from studio import Studio
 
@@ -39,9 +39,16 @@ def self_test():
         if duration(video) <= 0:
             raise RuntimeError("生成的视频无效")
         photo = Image.open(image).convert("RGBA")
-        motion = Motion(photo, Image.new("L", photo.size, 255), "星空闪烁", 70)
+        device, _ = motion_device()
+        motion = Motion(photo, Image.new("L", photo.size, 255), "星空闪烁", 70, device=device)
         export_webp(motion, folder / "motion.webp")
-    return {"ok": True, "cuda_available": torch.cuda.is_available(), "alignment": aligned}
+        encoder, _ = mp4_encoder(device)
+        motion_video = folder / "motion.mp4"
+        export_mp4(motion, motion_video, encoder=encoder)
+        if abs(duration(motion_video) - 4) > 0.05:
+            raise RuntimeError("微动 MP4 时长无效")
+    return {"ok": True, "cuda_available": torch.cuda.is_available(), "alignment": aligned,
+            "motion_device": device, "motion_encoder": encoder}
 
 
 if __name__ == "__main__":

@@ -1,8 +1,10 @@
 import os
+import json
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -10,10 +12,132 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog
 
-from image_motion import AnimatedSource, EFFECTS, FRAMES, Motion, MotionDialog, export_animated_webp, export_webp
+from image_motion import (AnimatedSource, EFFECTS, FRAMES, Motion, MotionDialog,
+                          export_animated_webp, export_mp4, export_webp, motion_device, mp4_encoder)
+from mtv import tool
 
 
 class MotionTests(unittest.TestCase):
+    def test_webp_exports_prefer_gpu_for_static_and_animated_sources(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        for animated in (False, True):
+            with self.subTest(animated=animated):
+                jobs = []
+                def job_type(fn):
+                    jobs.append(fn)
+                    return Mock()
+                dialog = MotionDialog(job_type)
+                self.assertTrue(dialog.prefer_gpu.isChecked())
+                dialog.source = Path("source.webp")
+                dialog.photo = Image.new("RGBA", (30, 30), "red")
+                dialog.canvas.load(dialog.photo)
+                dialog.fill_mask(255)
+                source = Mock() if animated else None
+                dialog.animated_source = source
+                with patch("image_motion.motion_device", return_value=("cuda:0", "GPU：Test GPU")) as select, \
+                     patch("image_motion.Motion") as motion, \
+                     patch("image_motion.export_webp") as export_static, \
+                     patch("image_motion.export_animated_webp") as export_animated, \
+                     patch.object(QFileDialog, "getSaveFileName", return_value=("output.webp", "")):
+                    dialog.export()
+                    select.assert_called_once_with(True)
+                    self.assertEqual(motion.call_args.kwargs["device"], "cuda:0")
+                    jobs[0]()
+                    if animated:
+                        export_animated.assert_called_once_with(motion.return_value, source, "output.webp")
+                        export_static.assert_not_called()
+                    else:
+                        export_static.assert_called_once_with(motion.return_value, "output.webp")
+                        export_animated.assert_not_called()
+                    dialog.job.result.connect.call_args.args[0]("output.webp")
+                    self.assertIn("<a href=", dialog.status.text())
+                    self.assertIn("output.webp", dialog.status.text())
+                dialog.job = None
+                dialog.reject()
+        self.assertIsNotNone(app)
+
+    def test_device_selection_reports_cpu_when_cuda_is_unavailable(self):
+        self.assertEqual(motion_device(False), ("cpu", "CPU（手动选择）"))
+        with patch.dict("sys.modules", {"torch": None}):
+            device, label = motion_device()
+        self.assertEqual(device, "cpu")
+        self.assertIn("未安装", label)
+
+    def test_dialog_uses_selected_device_and_shows_encoder(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        dialog = MotionDialog(None)
+        dialog.source = Path("source.png")
+        dialog.photo = Image.new("RGBA", (30, 30), "red")
+        dialog.canvas.load(dialog.photo)
+        dialog.fill_mask(255)
+        dialog.prefer_gpu.setChecked(False)
+        self.assertEqual(dialog.motion().device, "cpu")
+        self.assertIn("手动选择", dialog.device_info.text())
+        dialog.prefer_gpu.setChecked(True)
+        with patch("image_motion.motion_device", return_value=("cuda:0", "GPU：Test GPU")), \
+             patch("image_motion.Motion") as motion, \
+             patch("image_motion.mp4_encoder", return_value=("h264_nvenc", "MP4 编码：NVIDIA NVENC")), \
+             patch.object(QFileDialog, "getSaveFileName", return_value=("", "")):
+            motion.return_value.device = "cuda:0"
+            dialog.export(format="mp4")
+            self.assertEqual(motion.call_args.kwargs["device"], "cuda:0")
+            self.assertIn("Test GPU", dialog.device_info.text())
+            self.assertIn("NVENC", dialog.device_info.text())
+        dialog.reject()
+        self.assertIsNotNone(app)
+
+    def test_mp4_encoder_selection_reports_missing_nvenc_and_errors(self):
+        with patch("image_motion.subprocess.check_output", return_value=" V..... libx264"):
+            self.assertEqual(mp4_encoder("cuda:0"), ("libx264", "MP4 编码：CPU（FFmpeg 未提供 NVENC）"))
+        with patch("image_motion.subprocess.check_output", return_value=" V....D h264_nvenc"):
+            self.assertEqual(mp4_encoder("cuda:0")[0], "h264_nvenc")
+        with patch("image_motion.subprocess.check_output", side_effect=subprocess.CalledProcessError(1, "ffmpeg")):
+            with self.assertRaises(subprocess.CalledProcessError):
+                mp4_encoder("cuda:0")
+
+    def test_mp4_pads_odd_dimensions_flattens_alpha_and_preserves_static_duration(self):
+        photo = Image.new("RGBA", (81, 63), (255, 0, 0, 0))
+        ImageDraw.Draw(photo).rectangle((20, 10, 60, 50), fill=(20, 40, 60, 255))
+        motion = Motion(photo, Image.new("L", photo.size, 255), "细雨朦朦", 70)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "motion.mp4"
+            export_mp4(motion, path)
+            probe = json.loads(subprocess.check_output(
+                [tool("ffprobe"), "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]))
+            stream = probe["streams"][0]
+            self.assertEqual((stream["width"], stream["height"]), (82, 64))
+            self.assertEqual(stream["codec_name"], "h264")
+            self.assertAlmostEqual(float(probe["format"]["duration"]), 4, places=2)
+            raw = subprocess.check_output(
+                [tool("ffmpeg"), "-v", "error", "-i", str(path), "-frames:v", "1",
+                 "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            frame = np.frombuffer(raw, np.uint8).reshape(64, 82, 3)
+            self.assertLess(frame[:5, :5].max(), 10)
+            self.assertGreater(frame[30, 40].max(), 30)
+
+    def test_mp4_animated_source_preserves_timing_and_source_frames(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = Image.new("RGBA", (80, 80), "red")
+            second = Image.new("RGBA", first.size, "blue")
+            source_path, output = root / "source.webp", root / "output.mp4"
+            first.save(source_path, save_all=True, append_images=[second],
+                       duration=[170, 310], loop=0, lossless=True)
+            mask = Image.new("L", first.size)
+            ImageDraw.Draw(mask).rectangle((30, 30, 50, 50), fill=255)
+            motion = Motion(first, mask, "细雨朦朦", 70)
+            export_mp4(motion, output, source=AnimatedSource(source_path, first.size))
+            info = json.loads(subprocess.check_output(
+                [tool("ffprobe"), "-v", "error", "-show_format", "-of", "json", str(output)]))
+            self.assertAlmostEqual(float(info["format"]["duration"]), 0.480, delta=0.005)
+            for time, channel in ((0, 0), (0.25, 2)):
+                raw = subprocess.check_output(
+                    [tool("ffmpeg"), "-v", "error", "-ss", str(time), "-i", str(output),
+                     "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+                self.assertGreater(np.frombuffer(raw, np.uint8).reshape(80, 80, 3)[5, 5, channel], 230)
+
     def test_large_stars_have_cross_rays_and_twinkle_within_selection(self):
         photo = Image.new("RGBA", (100, 100), (0, 0, 0, 128))
         mask = Image.new("L", photo.size)
@@ -169,6 +293,8 @@ class MotionTests(unittest.TestCase):
             with patch.object(QFileDialog, "getOpenFileName", return_value=(str(source_path), "")):
                 dialog.open_photo()
             self.assertIsNotNone(dialog.animated_source)
+            self.assertIn("<a href=", dialog.status.text())
+            self.assertIn("source.webp", dialog.status.text())
             dialog.fill_mask(255)
             dialog.preview()
             self.assertTrue(dialog.timer.isActive())
@@ -200,6 +326,18 @@ class MotionTests(unittest.TestCase):
         weaker.large_stars = []
         self.assertLess(weaker.frame(0).getpixel((50, 50))[0], bright[0])
 
+    def test_fine_rain_falls_down_and_loops(self):
+        photo = Image.new("RGBA", (80, 80), (0, 0, 0, 255))
+        animation = Motion(photo, Image.new("L", photo.size, 255), "细雨朦朦", 70)
+        animation.raindrops = [(40, 20, 8, 48, 120)]
+
+        first = animation.frame(0)
+        falling = animation.frame(12)
+        self.assertGreater(first.getpixel((40, 20))[0], 0)
+        self.assertEqual(falling.getpixel((40, 20)), photo.getpixel((40, 20)))
+        self.assertGreater(falling.getpixel((40, 32))[0], 0)
+        np.testing.assert_array_equal(np.asarray(animation.frame(FRAMES)), np.asarray(first))
+
     def test_mask_and_loop_for_each_effect(self):
         rng = np.random.default_rng(12)
         photo = Image.fromarray(rng.integers(0, 180, (100, 160, 3), dtype=np.uint8)).convert("RGBA")
@@ -229,3 +367,69 @@ class MotionTests(unittest.TestCase):
     def test_empty_selection(self):
         with self.assertRaises(ValueError):
             Motion(Image.new("RGBA", (20, 20)), Image.new("L", (20, 20)), EFFECTS[0], 70)
+
+
+class CudaMotionTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.device, label = motion_device()
+        if cls.device == "cpu":
+            raise unittest.SkipTest(label)
+
+    def test_all_gpu_effects_animate_loop_and_preserve_unselected_pixels(self):
+        rng = np.random.default_rng(42)
+        photo = Image.fromarray(rng.integers(10, 180, (100, 160, 4), dtype=np.uint8))
+        mask = Image.new("L", photo.size)
+        ImageDraw.Draw(mask).rectangle((35, 18, 131, 80), fill=255)
+        original = np.asarray(photo)
+        for effect in EFFECTS:
+            with self.subTest(effect=effect):
+                motion = Motion(photo, mask, effect, 90, device=self.device)
+                self.assertEqual(motion.gpu.photo.device.type, "cuda")
+                first, later = np.asarray(motion.frame(0)), np.asarray(motion.frame(10.5))
+                self.assertFalse(np.array_equal(first, later))
+                np.testing.assert_array_equal(later[np.asarray(mask) == 0], original[np.asarray(mask) == 0])
+                np.testing.assert_array_equal(first, np.asarray(motion.frame(FRAMES)))
+                weaker = Motion(photo, mask, effect, 10, device=self.device)
+                strong_diff = np.abs(later.astype(float) - original).mean()
+                weak_diff = np.abs(np.asarray(weaker.frame(10.5)).astype(float) - original).mean()
+                self.assertGreater(strong_diff, weak_diff)
+                changed_source = Image.new("RGBA", photo.size, (25, 80, 140, 180))
+                changed = np.asarray(motion.frame(10.5, changed_source))
+                np.testing.assert_array_equal(changed[np.asarray(mask) == 0],
+                                              np.asarray(changed_source)[np.asarray(mask) == 0])
+
+    def test_gpu_export_webp_and_nvenc_mp4(self):
+        photo = Image.new("RGBA", (160, 100), (20, 40, 60, 255))
+        motion = Motion(photo, Image.new("L", photo.size, 255), "细雨朦朦", 70, device=self.device)
+        encoder, _ = mp4_encoder(self.device)
+        if encoder != "h264_nvenc":
+            self.skipTest("FFmpeg 未提供 NVENC")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            webp, mp4 = root / "motion.webp", root / "motion.mp4"
+            export_webp(motion, webp)
+            with Image.open(webp) as result:
+                self.assertTrue(result.is_animated)
+            export_mp4(motion, mp4, encoder=encoder)
+            stream = json.loads(subprocess.check_output(
+                [tool("ffprobe"), "-v", "error", "-show_streams", "-of", "json", str(mp4)]))["streams"][0]
+            self.assertIn("nvenc", stream["tags"]["encoder"].lower())
+            self.assertAlmostEqual(float(stream["duration"]), 4, places=2)
+            source_path = root / "source.webp"
+            photo.save(source_path, save_all=True, append_images=[Image.new("RGBA", photo.size, "blue")],
+                       duration=[170, 310], loop=0, lossless=True)
+            source = AnimatedSource(source_path, photo.size)
+            export_animated_webp(motion, source, webp)
+            with Image.open(webp) as result:
+                self.assertTrue(result.is_animated)
+                elapsed = 0
+                for index in range(result.n_frames):
+                    result.seek(index)
+                    result.load()
+                    elapsed += result.info["duration"]
+                self.assertEqual(elapsed, 480)
+            export_mp4(motion, mp4, source=source, encoder=encoder)
+            stream = json.loads(subprocess.check_output(
+                [tool("ffprobe"), "-v", "error", "-show_streams", "-of", "json", str(mp4)]))["streams"][0]
+            self.assertAlmostEqual(float(stream["duration"]), 0.480, delta=0.005)

@@ -1,9 +1,11 @@
 from functools import lru_cache
+from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, Qt
-from PySide6.QtGui import QIcon, QPainter, QPixmap
+from PySide6.QtCore import QByteArray, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
+from PySide6.QtWidgets import QLabel, QMessageBox
 
 
 _PATHS = {
@@ -27,6 +29,27 @@ _PATHS = {
     "tone": "M12 3s-7 8-7 12a7 7 0 0 0 14 0c0-4-7-12-7-12z M15 17l1-2",
     "title": "M3 5h18 M12 5v15 M8 20h8",
 }
+
+
+class StatusLabel(QLabel):
+    def __init__(self, text):
+        super().__init__(text)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.LinksAccessibleByMouse |
+                                     Qt.TextInteractionFlag.LinksAccessibleByKeyboard)
+        self.linkActivated.connect(self.open_file)
+
+    def set_file(self, prefix, path, suffix=""):
+        path = Path(path).resolve()
+        url = QUrl.fromLocalFile(str(path)).toString(QUrl.ComponentFormattingOption.FullyEncoded)
+        self.setText(f'{escape(prefix)}<a href="{escape(url, quote=True)}" '
+                     f'style="color:#93dfdf">{escape(str(path))}</a>{escape(suffix)}')
+
+    def open_file(self, link):
+        url = QUrl(link)
+        if not url.isLocalFile() or not Path(url.toLocalFile()).is_file():
+            QMessageBox.warning(self, "无法打开文件", "文件不存在或无法访问。")
+        elif not QDesktopServices.openUrl(url):
+            QMessageBox.warning(self, "无法打开文件", "无法使用系统默认程序打开此文件。")
 
 
 @lru_cache(maxsize=1)
