@@ -12,12 +12,13 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QGroupBox, 
 
 from appearance import StatusLabel, app_icon, apply_theme, icon
 from asset_library import AssetLibrary
+from audio_editor import AudioEditor
 from image_motion import MotionDialog
 from mtv import ASPECT_RATIOS, MOTIONS, TEXT_EFFECTS, TONES, TRANSITIONS, align, duration, load_csv, render, save_csv, validate
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 PROJECT_FILTER = "MTV 项目 (*.json)"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 
 
 class Job(QThread):
@@ -67,6 +68,7 @@ class Studio(QWidget):
         tools_menu = menubar.addMenu("工具")
         tools_menu.addAction(icon("motion"), "图片动效素材工坊…", self.open_motion_tool)
         tools_menu.addAction(icon("image"), "素材库…", self.open_asset_library)
+        tools_menu.addAction(icon("music"), "音频编辑…", self.open_audio_editor)
         about_menu = menubar.addMenu("关于")
         about_menu.addAction("关于 MTV Studio", self.show_about)
         self.info = QLabel()
@@ -142,6 +144,10 @@ class Studio(QWidget):
 
     def open_asset_library(self):
         AssetLibrary(self.settings, self).exec()
+
+    def open_audio_editor(self):
+        self.player.pause()
+        AudioEditor(Job, self).exec()
 
     def project_data(self, base):
         def asset(path):
@@ -291,7 +297,7 @@ class Studio(QWidget):
 
     def pick_images(self):
         paths, _ = QFileDialog.getOpenFileNames(self, "选择图片（按文件名排序）", str(ROOT),
-                                                "图片 (*.jpg *.jpeg *.png *.webp)")
+                                                "图片 (*.jpg *.jpeg *.png *.webp *.gif)")
         if paths:
             images = sorted(Path(path).resolve() for path in paths)
             selected = self.image_selections()

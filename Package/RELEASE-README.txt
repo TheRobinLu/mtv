@@ -23,6 +23,11 @@ in the application settings, not copies of the files. Removing a library entry
 never deletes its file. Moving a file leaves a missing entry until removed.
 Existing main-window import buttons continue to select files directly.
 
+Tools > Audio Editor opens an MP3, selects the start and end in seconds,
+previews the selected range, and saves it as a new MP3. Trimming re-encodes
+the selection at high quality for accurate cuts; the source is not overwritten.
+Click the exported file link to open it with the Windows default application.
+
 Third-party components and license notices are in THIRD-PARTY.
 The bundled speech model is by Jonatas Grosman, Apache License 2.0:
 https://huggingface.co/jonatasgrosman/wav2vec2-large-xlsr-53-chinese-zh-cn

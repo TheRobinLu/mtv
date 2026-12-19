@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QApplication, QFileDialog, QMenuBar, QMessageBox
 
 from appearance import StatusLabel
 from image_motion import MotionDialog
-from studio import APP_VERSION, Studio
+from studio import APP_VERSION, Job, Studio
 
 
 class ProjectTests(unittest.TestCase):
@@ -90,6 +90,17 @@ class ProjectTests(unittest.TestCase):
             next(action for action in menu.actions() if action.text() == "素材库…").trigger()
             library.assert_called_once_with(w.settings, w)
             library.return_value.exec.assert_called_once()
+        self.assertEqual(w.project_data(Path(tempfile.gettempdir())), state)
+        w.close()
+
+    def test_tools_menu_opens_audio_editor_without_changing_project(self):
+        w = Studio()
+        state = w.project_data(Path(tempfile.gettempdir()))
+        menu = next(action.menu() for action in w.findChild(QMenuBar).actions() if action.text() == "工具")
+        with patch("studio.AudioEditor") as editor:
+            next(action for action in menu.actions() if action.text() == "音频编辑…").trigger()
+            editor.assert_called_once_with(Job, w)
+            editor.return_value.exec.assert_called_once()
         self.assertEqual(w.project_data(Path(tempfile.gettempdir())), state)
         w.close()
 
@@ -177,6 +188,18 @@ class ProjectTests(unittest.TestCase):
                     w.pick_images()
             self.assertEqual(w.images, [second])
             self.assertEqual(w.image_selections(), [None, second])
+            with patch.object(w, "can_replace", return_value=True):
+                w.close()
+
+    def test_image_picker_includes_gif(self):
+        with tempfile.TemporaryDirectory() as temp:
+            image = Path(temp) / "动图.gif"
+            image.touch()
+            w = Studio()
+            with patch.object(QFileDialog, "getOpenFileNames", return_value=([str(image)], "")) as picker:
+                w.pick_images()
+            self.assertIn("*.gif", picker.call_args.args[3])
+            self.assertEqual(w.images, [image.resolve()])
             with patch.object(w, "can_replace", return_value=True):
                 w.close()
 

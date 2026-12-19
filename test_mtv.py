@@ -192,6 +192,28 @@ class TimelineTests(unittest.TestCase):
                 self.assertGreater(rgb[frame, 2], 200)
             self.assertTrue((rgb[31:] > 220).all())
 
+    def test_animated_gif_loops_during_render(self):
+        from PIL import Image
+
+        ffmpeg = tool("ffmpeg")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            anim, audio, video = root / "anim.gif", root / "a.wav", root / "v.mp4"
+            Image.new("RGB", (64, 64), "red").save(
+                anim, save_all=True, append_images=[Image.new("RGB", (64, 64), "blue")],
+                duration=[200, 300], loop=0)
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                            "-t", "1.2", str(audio)], check=True)
+            render(audio, [anim], [(1, 1.2, "字幕")], video, motion="静止")
+            raw = subprocess.check_output(
+                [ffmpeg, "-v", "error", "-i", str(video), "-vf", "crop=2:2:10:10",
+                 "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            rgb = np.frombuffer(raw, np.uint8).reshape(-1, 4, 3)[:, 0]
+            self.assertEqual(len(rgb), 30)
+            self.assertGreater(rgb[2, 0], 200)
+            self.assertGreater(rgb[8, 2], 100)
+            self.assertGreater(rgb[17, 0], 100)
+
     def test_blended_render_preserves_length_and_fades_only_the_title(self):
         ffmpeg = tool("ffmpeg")
         with tempfile.TemporaryDirectory() as temp:

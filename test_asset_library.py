@@ -72,6 +72,20 @@ class AssetLibraryTests(unittest.TestCase):
         self.assertIsNone(self.window.image.source)
         self.assertEqual(self.window.text.toPlainText(), "第一行\n第二行")
 
+    def test_import_and_preview_animated_gif(self):
+        image = self.root / "动图.gif"
+        first = Image.new("RGB", (30, 30), "red")
+        first.save(image, save_all=True, append_images=[Image.new("RGB", first.size, "blue")],
+                   duration=[170, 310], loop=0)
+        self.add([image])
+        self.assertEqual(self.window.paths, [str(image)])
+        self.window.list.setCurrentRow(0)
+        self.assertIs(self.window.views.currentWidget(), self.window.image)
+        self.assertTrue(self.window.image.timer.isActive())
+        self.assertEqual(self.window.image.source.tell(), 0)
+        self.window.image.next_frame()
+        self.assertEqual(self.window.image.source.tell(), 1)
+
     def test_audio_and_video_preview_and_close_stop_player(self):
         audio, video = self.root / "音频.mp3", self.root / "视频.mp4"
         audio.touch()

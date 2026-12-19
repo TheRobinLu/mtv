@@ -294,6 +294,10 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
                                                  "-show_entries", "stream=codec_name", "-of", "csv=p=0", source],
                                                 text=True).strip()
                 animated = codec == "webp_anim"
+            elif source.suffix.lower() == ".gif":
+                from PIL import Image
+                with Image.open(source) as frame:
+                    animated = frame.is_animated
             if animated:
                 # The WebP demuxer cannot reliably seek back for -stream_loop.
                 # Cache one timed cycle in a seekable file before repeating it.

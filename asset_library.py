@@ -14,12 +14,12 @@ from appearance import app_icon
 
 
 ASSET_TYPES = {
-    "图片": {".jpg", ".jpeg", ".png", ".webp"},
+    "图片": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
     "音频": {".mp3", ".wav", ".m4a", ".flac", ".ogg"},
     "视频": {".mp4", ".mov", ".mkv", ".webm"},
     "歌词": {".txt", ".lrc"},
 }
-ASSET_FILTER = ("素材 (*.jpg *.jpeg *.png *.webp *.mp3 *.wav *.m4a *.flac *.ogg "
+ASSET_FILTER = ("素材 (*.jpg *.jpeg *.png *.webp *.gif *.mp3 *.wav *.m4a *.flac *.ogg "
                 "*.mp4 *.mov *.mkv *.webm *.txt *.lrc)")
 SETTINGS_KEY = "asset_library/paths"
 
@@ -280,3 +280,7 @@ class AssetLibrary(QDialog):
     def done(self, result):
         self.stop_preview()
         super().done(result)
+
+    def closeEvent(self, event):
+        self.stop_preview()
+        super().closeEvent(event)
