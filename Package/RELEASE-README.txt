@@ -17,11 +17,12 @@ duration; static images produce a four-second clip. Main MTV video encoding
 is unchanged (CPU). The application does not require an internet connection.
 
 Projects and media are not included. Choose your own music, lyrics and images.
-The Tools > Asset Library window adds, previews and removes references to local
-images (including animated WebP), audio, video and lyric text. It stores paths
-in the application settings, not copies of the files. Removing a library entry
-never deletes its file. Moving a file leaves a missing entry until removed.
-Existing main-window import buttons continue to select files directly.
+Tools > Asset Library shows the current project's music, lyrics and images
+(including animated WebP and GIF). Add, replace or remove references there;
+save the project to keep changes. Replacing an image updates its timeline
+references; removing one clears them. Music and lyric changes retain the lyric
+timeline, which may need adjustment. Source files are never modified or deleted.
+Missing files can be replaced. Existing import buttons still work.
 
 Tools > Audio Editor opens an MP3, selects the start and end in seconds,
 previews the selected range, and saves it as a new MP3. Trimming re-encodes

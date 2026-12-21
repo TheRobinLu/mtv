@@ -10,6 +10,26 @@ from mtv import ctc_spans, display_text, duration, load_csv, lyrics, opening_tex
 
 
 class TimelineTests(unittest.TestCase):
+    def test_cool_tone_changes_rendered_colors(self):
+        ffmpeg = tool("ffmpeg")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio, image = root / "audio.wav", root / "image.png"
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                            "-t", "1", str(audio)], check=True)
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=gray:s=64x64",
+                            "-frames:v", "1", str(image)], check=True)
+            colors = []
+            for tone in ("原色", "冷色"):
+                video = root / f"{tone}.mp4"
+                render(audio, [image], [(0.8, 1, "歌词")], video, motion="静止", tone=tone)
+                raw = subprocess.check_output(
+                    [ffmpeg, "-v", "error", "-i", str(video), "-frames:v", "1",
+                     "-vf", "crop=2:2:10:10", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+                colors.append(np.frombuffer(raw, np.uint8).reshape(-1, 3)[0].astype(int))
+            self.assertLess(colors[1][0], colors[0][0] - 4)
+            self.assertGreater(colors[1][2], colors[0][2] + 4)
+
     def test_landscape_render_uses_16_by_9_dimensions(self):
         ffmpeg = tool("ffmpeg")
         ffprobe = tool("ffprobe")
@@ -37,6 +57,30 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(opening_text("Title", "Subtitle", ""),
                          '<font size="22">Title</font>\n<font size="8">Subtitle</font>')
 
+    def test_opening_visible_until_18_seconds_with_and_without_fade(self):
+        ffmpeg = tool("ffmpeg")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio, image = root / "audio.wav", root / "image.png"
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                            "-t", "19", str(audio)], check=True)
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=black:s=64x64",
+                            "-frames:v", "1", str(image)], check=True)
+            for effect in ("无动画", "淡入淡出"):
+                with self.subTest(effect=effect), patch.dict("mtv.ASPECT_RATIOS", {"竖屏 9:16": (270, 480)}):
+                    video = root / f"{effect}.mp4"
+                    render(audio, [image], [(18.5, 19, "歌词")], video, motion="静止",
+                           title="Title", author="Author", text_effect=effect)
+                    for seconds, visible in ((11, True), (17, True), (18.2, False)):
+                        raw = subprocess.check_output(
+                            [ffmpeg, "-v", "error", "-ss", str(seconds), "-i", str(video),
+                             "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+                        peak = np.frombuffer(raw, np.uint8).max()
+                        if visible:
+                            self.assertGreater(peak, 40)
+                        else:
+                            self.assertLess(peak, 10)
+
     def test_transitions_last_two_seconds_when_images_are_long_enough(self):
         ffmpeg = tool("ffmpeg")
         with tempfile.TemporaryDirectory() as temp:
@@ -50,23 +94,27 @@ class TimelineTests(unittest.TestCase):
                 image = root / (color + ".png")
                 ff("-f", "lavfi", "-i", "color=" + color, "-frames:v", "1", str(image))
                 images.append(image)
-            for transition in ("交叉淡化", "向左擦除"):
+            for transition in ("交叉淡化", "向左擦除", "向下擦除"):
                 with self.subTest(transition=transition):
                     video = root / "output.mp4"
                     render(audio, images, [(0, 1, "歌词")], video,
                            motion="静止", transition=transition)
-                    def pixel(x):
+                    def pixel(x, y=100):
                         raw = ff("-ss", "4.1", "-i", str(video), "-frames:v", "1",
-                                 "-vf", f"crop=2:2:{x}:100", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+                                 "-vf", f"crop=2:2:{x}:{y}", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
                         return np.frombuffer(raw, np.uint8).reshape(-1, 3)[0]
                     if transition == "交叉淡化":
                         color = pixel(100)
                         self.assertGreater(color[0], 40)
                         self.assertGreater(color[2], 100)
-                    else:
+                    elif transition == "向左擦除":
                         left, right = pixel(100), pixel(980)
                         self.assertTrue((left[0] > 200 and right[2] > 200) or
                                         (right[0] > 200 and left[2] > 200))
+                    else:
+                        top, bottom = pixel(100, 100), pixel(100, 1800)
+                        self.assertGreater(top[2], 200)
+                        self.assertGreater(bottom[0], 200)
 
     def test_timeline_csv_round_trip_and_legacy_format(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -146,6 +194,7 @@ class TimelineTests(unittest.TestCase):
                            subtitle="Subtitle", author="Author", text_effect=effect)
                     opening = next(call.args[1] for call in write.call_args_list
                                    if call.args[0].name == "opening.srt")
+                    self.assertEqual(opening[0][:2], (0, 1))
                     self.assertEqual(opening[0][2], '<font size="22">Title</font>\n'
                                                    '<font size="8">Subtitle</font>\n'
                                                    '\u00a0\n\u00a0\n'

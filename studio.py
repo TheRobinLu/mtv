@@ -14,11 +14,18 @@ from appearance import StatusLabel, app_icon, apply_theme, icon
 from asset_library import AssetLibrary
 from audio_editor import AudioEditor
 from image_motion import MotionDialog
-from mtv import ASPECT_RATIOS, MOTIONS, TEXT_EFFECTS, TONES, TRANSITIONS, align, duration, load_csv, render, save_csv, validate
+from mtv import ASPECT_RATIOS, MOTIONS, OPENING_DURATION, TEXT_EFFECTS, TONES, TRANSITIONS, align, duration, load_csv, render, save_csv, validate
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 PROJECT_FILTER = "MTV 项目 (*.json)"
-APP_VERSION = "0.5.0"
+APP_VERSION = "0.6.0"
+
+APP_CHANGES = """
+0.6.0:
+  - 新增对 GIF,WebP 动画的支持
+  - 优化片头字幕淡入淡出效果
+  - 修复若干已知问题
+"""
 
 
 class Job(QThread):
@@ -73,7 +80,7 @@ class Studio(QWidget):
         about_menu.addAction("关于 MTV Studio", self.show_about)
         self.info = QLabel()
         layout.addWidget(self.info)
-        opening = QGroupBox("片头字幕（视频开头 10 秒）")
+        opening = QGroupBox(f"片头字幕（视频开头 {OPENING_DURATION} 秒）")
         layout.addWidget(opening)
         credits = QHBoxLayout(opening)
         self.title = QLineEdit()
@@ -143,7 +150,18 @@ class Studio(QWidget):
         MotionDialog(Job, self).exec()
 
     def open_asset_library(self):
-        AssetLibrary(self.settings, self).exec()
+        self.player.pause()
+        AssetLibrary(self).exec()
+
+    def apply_assets(self, audio, text, images, replacements=None):
+        selected = self.image_selections()
+        replacements = replacements or {}
+        self.audio, self.text, self.images = audio, text, images
+        for i, image in enumerate(selected):
+            image = replacements.get(image, image)
+            self.set_image_options(self.table.cellWidget(i, 3), image if image in images else None)
+        self.refresh()
+        self.status.setText("项目素材已更改，请保存项目；歌词时间轴保持不变，请检查是否仍然匹配。")
 
     def open_audio_editor(self):
         self.player.pause()

@@ -196,10 +196,13 @@ def opening_text(title, subtitle, author):
 
 
 MOTIONS = {"缓慢推近": "1+0.07*on/{n}", "缓慢拉远": "1.07-0.07*on/{n}", "静止": "1"}
-TRANSITIONS = {"直接切换": None, "交叉淡化": "fade", "向左擦除": "wipeleft"}
-TONES = {"原色": None, "暖色": "colorbalance=rm=.06:bm=-.05", "黑白": "hue=s=0"}
+TRANSITIONS = {"直接切换": None, "交叉淡化": "fade", "向左擦除": "wipeleft", "向下擦除": "wipedown"}
+TONES = {"原色": None, "暖色": "colorbalance=rm=.06:bm=-.05",
+         "冷色": "colorbalance=rs=-.06:bs=.05:rm=-.06:bm=.05:rh=-.06:bh=.05",
+         "黑白": "hue=s=0"}
 TEXT_EFFECTS = ("无动画", "淡入淡出")
 ASPECT_RATIOS = {"竖屏 9:16": (1080, 1920), "横屏 16:9": (1920, 1080)}
+OPENING_DURATION = 18
 
 
 def render(audio, images, rows, output, *, title="", subtitle="", author="",
@@ -263,7 +266,7 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
             filters.append("subtitles=lyrics.srt:force_style='FontName=KaiTi,FontSize=14,MarginV=40,Outline=1'")
         opening = opening_text(title, subtitle, author)
         if opening:
-            subtitle_file(folder / "opening.srt", [(0, min(10, length), opening)])
+            subtitle_file(folder / "opening.srt", [(0, min(OPENING_DURATION, length), opening)])
             opening_file = "opening.srt"
             if text_effect == "淡入淡出":
                 # Convert styled SRT first so all three font sizes survive the animation.

@@ -88,7 +88,7 @@ class ProjectTests(unittest.TestCase):
         menu = next(action.menu() for action in w.findChild(QMenuBar).actions() if action.text() == "工具")
         with patch("studio.AssetLibrary") as library:
             next(action for action in menu.actions() if action.text() == "素材库…").trigger()
-            library.assert_called_once_with(w.settings, w)
+            library.assert_called_once_with(w)
             library.return_value.exec.assert_called_once()
         self.assertEqual(w.project_data(Path(tempfile.gettempdir())), state)
         w.close()
@@ -135,7 +135,8 @@ class ProjectTests(unittest.TestCase):
                 w.table.cellWidget(0, 3).setCurrentIndex(1)
                 w.author.setText("作者")
                 w.effect_boxes["aspect"].setCurrentText("横屏 16:9")
-                w.effect_boxes["tone"].setCurrentIndex(1)
+                w.effect_boxes["tone"].setCurrentText("冷色")
+                self.assertEqual(w.effect_boxes["tone"].currentText(), "冷色")
                 state = w.project_data(folder)
                 project = folder / "测试.json"
                 with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
