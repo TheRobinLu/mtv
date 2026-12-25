@@ -7,7 +7,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from mtv import ctc_spans, display_text, duration, lyrics, opening_text, render, subtitle_file, tool, validate
+from mtv import (CORNER_COLORS, ctc_spans, display_text, duration, lyrics, opening_text, render, subtitle_file,
+                 timeline_part, tool, validate)
 
 
 class TimelineTests(unittest.TestCase):
@@ -265,6 +266,9 @@ class TimelineTests(unittest.TestCase):
         self.assertEqual(display_text("甲！！！！！！乙，。！？丙...……丁！ ？！\n！！！...！"),
                          "甲   乙   丙   丁    \n   ")
 
+    def test_display_keeps_hyphen_slash_colon_and_middle_dot(self):
+        self.assertEqual(display_text("歌名-副标题/版本：作者·制作，测试"), "歌名-副标题/版本：作者·制作 测试")
+
     def test_skip_directions_but_keep_repeats(self):
         self.assertEqual(lyrics("[Intro]\n又[声部]相逢\n\n又相逢"), ["又相逢", "又相逢"])
 
@@ -395,3 +399,34 @@ class TimelineTests(unittest.TestCase):
             self.assertLess(10, mid.mean())
             self.assertLess(mid.mean(), frame(2)[10, 10].mean() - 10)
             self.assertGreater(frame(2.96)[10, 10].mean(), 220)
+
+    def test_corner_color_uses_random_light_palette_in_ass_bgr_order(self):
+        from mtv import corner_color
+        self.assertTrue(all(min(component for component in color) >= 160 for color in CORNER_COLORS))
+        with patch("mtv.random.choice", return_value=(255, 192, 203)):
+            self.assertEqual(corner_color(), "&H00CBC0FF")
+
+    def test_timeline_part_uses_selection_position_in_three_equal_parts(self):
+        self.assertEqual(timeline_part(0, 2, 9), "1/3")
+        self.assertEqual(timeline_part(3, 5, 9), "2/3")
+        self.assertEqual(timeline_part(7, 9, 9), "3/3")
+
+    def test_clip_export_trims_video_and_shows_title_and_part_at_top_corners(self):
+        ffmpeg = tool("ffmpeg")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio, image, video = root / "audio.wav", root / "image.png", root / "out.mp4"
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                            "-t", "6", str(audio)], check=True)
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=black:s=64x64",
+                            "-frames:v", "1", str(image)], check=True)
+            with patch.dict("mtv.ASPECT_RATIOS", {"竖屏 9:16": (270, 480)}):
+                render(audio, [image], [(3, 4, "歌词")], video, title="歌名", part_label="2/3",
+                       clip_start=2.5, clip_end=4.0)
+            self.assertAlmostEqual(duration(video), 1.5, places=2)
+            raw = subprocess.check_output(
+                [ffmpeg, "-v", "error", "-i", str(video), "-frames:v", "1",
+                 "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            frame = np.frombuffer(raw, np.uint8).reshape(480, 270, 3)
+            self.assertGreater(frame[:80, :120].max(), 50)
+            self.assertGreater(frame[:80, 150:].max(), 50)

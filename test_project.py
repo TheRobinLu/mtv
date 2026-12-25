@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PIL import Image
-from PySide6.QtCore import QPoint, QSettings, Qt
+from PySide6.QtCore import QItemSelectionModel, QPoint, QSettings, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMenuBar, QMessageBox, QPushButton
@@ -422,5 +422,66 @@ class ProjectTests(unittest.TestCase):
             self.assertIn("output.mp4", w.status.text())
             self.assertEqual(render.call_args.kwargs["image_changes"], [(1.7, second)])
             self.assertEqual(render.call_args.kwargs["aspect"], "横屏 16:9")
+            self.assertEqual(render.call_args.kwargs["clip_start"], 0.0)
+            self.assertIsNone(render.call_args.kwargs["clip_end"])
+            self.assertEqual(render.call_args.kwargs["part_label"], "完整版")
+            with patch.object(w, "can_replace", return_value=True):
+                w.close()
+
+    def test_export_default_name_uses_song_title(self):
+        w = Studio()
+        w.title.setText("我的歌")
+        with patch.object(QFileDialog, "getSaveFileName", return_value=("", "")) as dialog:
+            w.export()
+        self.assertEqual(Path(dialog.call_args.args[2]).name, "MV-我的歌.mp4")
+        w.title.setText("   ")
+        with patch.object(QFileDialog, "getSaveFileName", return_value=("", "")) as dialog:
+            w.export()
+        self.assertEqual(Path(dialog.call_args.args[2]).name, "MV.mp4")
+        with patch.object(w, "can_replace", return_value=True):
+            w.close()
+
+    def test_clicking_selected_timeline_row_clears_all_selection(self):
+        w = Studio()
+        w.resize(900, 600)
+        w.fill([(1, 2, "一"), (3, 4, "二"), (7, 8, "三")])
+        w.show()
+        self.app.processEvents()
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        w.table.selectionModel().select(w.table.model().index(0, 0), flags)
+        w.table.selectionModel().select(w.table.model().index(2, 0), flags)
+        self.assertEqual(w.selected_timeline_rows(), [0, 2])
+        rect = w.table.visualRect(w.table.model().index(0, 0))
+        QTest.mouseClick(w.table.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, rect.center())
+        self.app.processEvents()
+        self.assertEqual(w.selected_timeline_rows(), [])
+        rect = w.table.visualRect(w.table.model().index(1, 0))
+        QTest.mouseClick(w.table.viewport(), Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, rect.center())
+        self.app.processEvents()
+        self.assertEqual(w.selected_timeline_rows(), [1])
+        with patch.object(w, "can_replace", return_value=True):
+            w.close()
+
+    def test_export_with_selected_timeline_rows_uses_lead_in_and_part_label(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            audio, image = folder / "audio.wav", folder / "image.png"
+            audio.touch()
+            w = Studio()
+            w.audio = audio
+            w.images = [image]
+            w.fill([(1, 2, "一"), (3, 4, "二"), (7, 8, "三")])
+            w.table.selectRow(1)
+            self.assertEqual(w.selected_timeline_rows(), [1])
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(folder / "output.mp4"), "")), \
+                 patch("studio.duration", return_value=9), patch("studio.render") as render, \
+                 patch.object(w, "run_job") as run, patch.object(w, "job", Mock()):
+                w.export()
+                run.call_args.args[1]()
+                self.assertEqual(render.call_args.kwargs["clip_start"], 2.5)
+                self.assertEqual(render.call_args.kwargs["clip_end"], 4)
+                self.assertEqual(render.call_args.kwargs["part_label"], "2/3")
             with patch.object(w, "can_replace", return_value=True):
                 w.close()

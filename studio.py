@@ -1,26 +1,32 @@
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 from PySide6.QtCore import QIODevice, QSaveFile, QSettings, Qt, QThread, QUrl, Signal
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                               QMenuBar, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFileDialog, QGroupBox, QHBoxLayout, QHeaderView,
+                               QLabel, QLineEdit, QMenuBar, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
 from appearance import ExportProgress, StatusLabel, app_icon, apply_theme, icon, open_file_dialog
 from asset_library import AssetLibrary
 from audio_editor import AudioEditor
 from image_motion import MotionDialog
-from mtv import ASPECT_RATIOS, OPENING_DURATION, TEXT_EFFECTS, TONES, TRANSITIONS, align, duration, render, validate
+from mtv import (ASPECT_RATIOS, FULL_LABEL, OPENING_DURATION, TEXT_EFFECTS, TONES, TRANSITIONS, align, duration,
+                 render, timeline_part, validate)
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 PROJECT_FILTER = "MTV 项目 (*.json)"
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"
 
 APP_CHANGES = """
+0.8.0:
+  - 优化用户界面
+  - 增加分割导出功能
+
 0.7.0:
   - 新增对 mp4 动画的支持
   - 完成素材库功能， 加速mp4 动画处理
@@ -30,6 +36,29 @@ APP_CHANGES = """
   - 优化片头字幕淡入淡出效果
   - 修复若干已知问题
 """
+
+
+class TimelineTable(QTableWidget):
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            index = self.indexAt(event.position().toPoint())
+            if index.isValid() and any(i.row() == index.row()
+                                       for i in self.selectionModel().selectedIndexes()):
+                self.clearSelection()
+                event.accept()
+                return
+        super().mousePressEvent(event)
+
+    def mouseDoubleClickEvent(self, event):
+        index = self.indexAt(event.position().toPoint())
+        if (event.button() == Qt.MouseButton.LeftButton and index.isValid()
+                and self.cellWidget(index.row(), index.column()) is None
+                and index.flags() & Qt.ItemFlag.ItemIsEditable):
+            self.setCurrentIndex(index)
+            self.edit(index)
+            event.accept()
+            return
+        super().mouseDoubleClickEvent(event)
 
 
 class Job(QThread):
@@ -118,13 +147,15 @@ class Studio(QWidget):
             pair.addWidget(box, 1)
             bar.addLayout(pair, 1)
             self.effect_boxes[key] = box
-        self.table = QTableWidget(0, 4)
+        self.table = TimelineTable(0, 4)
         self.table.setHorizontalHeaderLabels(["开始（秒）", "结束（秒）", "歌词", "图片/视频"])
         for i, glyph in enumerate(("clock", "clock", "text", "image")):
             self.table.horizontalHeaderItem(i).setIcon(icon(glyph))
         self.table.horizontalHeaderItem(3).setToolTip(
             "选择图片或视频后从该行歌词开始切换；... 表示同上，首个切换前显示首个素材；全部为 ... 时平均切换。")
         self.table.setAlternatingRowColors(True)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.table.setColumnWidth(3, 180)
         for buttons in [
@@ -141,7 +172,7 @@ class Studio(QWidget):
                 btn.clicked.connect(fn)
                 bar.addWidget(btn)
         layout.addWidget(self.table)
-        self.status = StatusLabel("双击单元格可修改歌词与时间。")
+        self.status = StatusLabel("双击单元格可修改歌词与时间；选中时间轴行可导出所选部分（前移 0.5 秒）。")
         status_bar = QHBoxLayout()
         status_bar.addWidget(self.status, 1)
         self.export_progress = ExportProgress()
@@ -372,6 +403,9 @@ class Studio(QWidget):
             selected.append(Path(value) if value else None)
         return selected
 
+    def selected_timeline_rows(self):
+        return sorted({index.row() for index in self.table.selectionModel().selectedIndexes()})
+
     def confirm_replace_image_cues(self):
         if not any(self.image_selections()):
             return True
@@ -391,6 +425,7 @@ class Studio(QWidget):
             box.setToolTip("选择图片或视频从此行开始切换；... 表示同上，全部为 ... 时平均切换。")
             self.set_image_options(box, images[i])
             self.table.setCellWidget(i, 3, box)
+        self.table.clearSelection()
         self.status.setText(f"{len(rows)} 行歌词；图片或视频从所选行开始切换，... 表示同上；全部为 ... 时平均切换。")
 
     def rows(self):
@@ -446,17 +481,28 @@ class Studio(QWidget):
             self.error(exc)
 
     def export(self):
-        path, _ = QFileDialog.getSaveFileName(self, "导出视频", str(ROOT / "MTV.mp4"), "MP4 (*.mp4)")
+        title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", self.title.text()).strip(" .")
+        default = f"MV-{title}.mp4" if title else "MV.mp4"
+        path, _ = QFileDialog.getSaveFileName(self, "导出视频", str(ROOT / default), "MP4 (*.mp4)")
         if path:
             try:
                 rows = self.rows()
                 image_changes = [(row[0], image) for row, image in zip(rows, self.image_selections()) if image]
+                selected = self.selected_timeline_rows()
+                if selected:
+                    selected_start, selected_end = rows[selected[0]][0], rows[selected[-1]][1]
+                    clip_start = max(0.0, selected_start - 0.5)
+                    clip_end = selected_end
+                    part_label = timeline_part(selected_start, selected_end, duration(self.audio))
+                else:
+                    clip_start, clip_end, part_label = 0.0, None, FULL_LABEL
             except (ValueError, OSError, subprocess.SubprocessError) as exc:
                 return self.error(exc)
             credits = dict(title=self.title.text(), subtitle=self.subtitle.text(), author=self.author.text())
             effects = {key: box.currentText() for key, box in self.effect_boxes.items()}
             self.run_job("正在生成视频…",
                          lambda: render(self.audio, self.images, rows, path, image_changes=image_changes,
+                                        clip_start=clip_start, clip_end=clip_end, part_label=part_label,
                                         progress=self.job.progress.emit, **credits, **effects),
                          lambda _: self.status.set_file("已导出：", path), show_progress=True)
 

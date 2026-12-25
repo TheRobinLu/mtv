@@ -1,5 +1,7 @@
 """Local Mandarin lyric alignment and music video rendering."""
+import math
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -135,11 +137,17 @@ def subtitle_file(path, cues):
                                 for i, (a, b, s) in enumerate(cues, 1)), encoding="utf-8")
 
 
+KEPT_PUNCTUATION = frozenset("-/：·")
+
+
 def display_text(text):
     result = []
     punctuation_count = 0
     for char in text:
-        if unicodedata.category(char).startswith("P"):
+        if char in KEPT_PUNCTUATION:
+            punctuation_count = 0
+            result.append(char)
+        elif unicodedata.category(char).startswith("P"):
             punctuation_count += 1
             if punctuation_count <= 3:
                 result.append(" ")
@@ -168,22 +176,55 @@ TONES = {"原色": None, "暖色": "colorbalance=rm=.06:bm=-.05",
 TEXT_EFFECTS = ("无动画", "淡入淡出")
 ASPECT_RATIOS = {"竖屏 9:16": (1080, 1920), "横屏 16:9": (1920, 1080)}
 OPENING_DURATION = 18
+FULL_LABEL = "完整版"
+CORNER_COLORS = (
+    (255, 245, 170),  # 淡黄
+    (255, 192, 203),  # 粉红
+    (173, 216, 230),  # 浅蓝
+    (200, 240, 200),  # 浅绿
+    (225, 205, 255),  # 淡紫
+    (255, 220, 180),  # 浅橙
+)
+
+
+def corner_color():
+    red, green, blue = random.choice(CORNER_COLORS)
+    return f"&H00{blue:02X}{green:02X}{red:02X}"
+
+
+def timeline_part(start, end, length, parts=3):
+    """Return the 1-based part number of a timeline selection in equal time parts."""
+    if not (math.isfinite(length) and length > 0) or parts < 1:
+        raise ValueError("时间轴时长无效")
+    start = max(0.0, min(float(start), length))
+    end = max(start, min(float(end), length))
+    middle = (start + end) / 2
+    index = min(parts, max(1, int(middle * parts / length) + 1))
+    return f"{index}/{parts}"
 
 
 def render(audio, images, rows, output, *, title="", subtitle="", author="",
            transition="直接切换", tone="原色", text_effect="无动画",
-           aspect="竖屏 9:16", image_changes=None, progress=None):
-    import math
-
+           aspect="竖屏 9:16", image_changes=None, progress=None,
+           clip_start=0.0, clip_end=None, part_label=None):
     audio, output = Path(audio).resolve(), Path(output).resolve()
     length = duration(audio)
     validate(rows, length)
     if not images:
         raise ValueError("请至少选择一个图片或视频素材")
     images = [Path(image).resolve() for image in images]
+    clip_start = float(clip_start or 0.0)
+    clip_end = length if clip_end is None else float(clip_end)
+    if not (math.isfinite(clip_start) and math.isfinite(clip_end)
+            and 0 <= clip_start < clip_end <= length):
+        raise ValueError("导出时间段无效")
+    clip_length = clip_end - clip_start
     ffmpeg = tool("ffmpeg")
     fps = 25
-    total = math.ceil(length * fps)
+    full_total = math.ceil(length * fps)
+    total = math.ceil(clip_length * fps)
+    if total <= 0:
+        raise ValueError("导出时间段过短")
     if image_changes:
         pictures, starts = [images[0]], [0]
         previous_time = -1
@@ -194,7 +235,7 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
             if image not in images:
                 raise ValueError(f"文件不在已选素材中：{image}")
             frame = math.ceil(start * fps - 1e-9)
-            if frame >= total:
+            if frame >= full_total:
                 raise ValueError("素材开始时间过于接近歌曲结尾")
             if frame == 0 and len(starts) == 1:
                 pictures[0] = image
@@ -205,10 +246,27 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
                 starts.append(frame)
             previous_time = start
     else:
-        if total < len(images):
+        if full_total < len(images):
             raise ValueError("歌曲太短，无法显示所有素材")
         pictures = images
-        starts = [total * i // len(pictures) for i in range(len(pictures))]
+        starts = [full_total * i // len(pictures) for i in range(len(pictures))]
+    if clip_start > 0 or clip_end < length:
+        offset = clip_start * fps
+        local_pictures, local_starts = [pictures[0]], [0]
+        for picture, frame in zip(pictures[1:], starts[1:]):
+            if frame / fps >= clip_end - 1e-9:
+                break
+            local = math.ceil(frame - offset - 1e-9)
+            if local <= 0:
+                local_pictures[0] = picture
+            elif local >= total:
+                break
+            elif local <= local_starts[-1]:
+                raise ValueError("素材切换间隔过短，无法在视频帧中区分")
+            else:
+                local_pictures.append(picture)
+                local_starts.append(local)
+        pictures, starts = local_pictures, local_starts
     ends = starts[1:] + [total]
     lengths = [end - start for start, end in zip(starts, ends)]
     blend, grade = TRANSITIONS[transition], TONES[tone]
@@ -219,8 +277,8 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
     except KeyError as exc:
         raise ValueError(f"不支持的画幅：{aspect}") from exc
     overlap = min(2 * fps, min(lengths)) if blend and len(pictures) > 1 else 0
-    clip_lengths = [length + (overlap if i < len(lengths) - 1 else 0)
-                    for i, length in enumerate(lengths)]
+    clip_lengths = [n + (overlap if i < len(lengths) - 1 else 0)
+                    for i, n in enumerate(lengths)]
     work_total = sum(clip_lengths) + total
     stage_progress = [0] * (len(pictures) + 1)
     progress_lock = Lock()
@@ -261,21 +319,41 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
                         raise ValueError(f"视频编码失败（退出码 {returncode}）："
                                          + log.read().decode(errors="replace").strip())
             report(stage, start + weight)
-        cues = [(a, b, clean) for a, b, line in rows if (clean := display_text(line)).strip()]
+        cues = []
+        for a, b, line in rows:
+            if b <= clip_start or a >= clip_end:
+                continue
+            clean = display_text(line)
+            if clean.strip():
+                cues.append((max(0.0, a - clip_start), min(clip_length, b - clip_start), clean))
         filters = [grade] if grade else []
         if cues:
             subtitle_file(folder / "lyrics.srt", cues)
             filters.append("subtitles=lyrics.srt:force_style='FontName=KaiTi,FontSize=14,MarginV=40,Outline=1'")
+        if part_label is not None:
+            color = corner_color()
+            corner_title = display_text(title.strip()).strip()
+            if corner_title:
+                subtitle_file(folder / "corner_title.srt", [(0, clip_length, corner_title)])
+                filters.append("subtitles=corner_title.srt:force_style='"
+                               f"FontName=SimHei,FontSize=10,Alignment=5,MarginL=20,MarginV=20,"
+                               f"PrimaryColour={color},Outline=1'")
+            if display_text(str(part_label).strip()).strip():
+                subtitle_file(folder / "corner_label.srt",
+                              [(0, clip_length, display_text(str(part_label).strip()).strip())])
+                filters.append("subtitles=corner_label.srt:force_style='"
+                               f"FontName=SimHei,FontSize=10,Alignment=7,MarginR=20,MarginV=20,"
+                               f"PrimaryColour={color},Outline=1'")
         opening = opening_text(title, subtitle, author)
         if opening:
-            subtitle_file(folder / "opening.srt", [(0, min(OPENING_DURATION, length), opening)])
+            subtitle_file(folder / "opening.srt", [(0, min(OPENING_DURATION, clip_length), opening)])
             opening_file = "opening.srt"
             if text_effect == "淡入淡出":
                 # Convert styled SRT first so all three font sizes survive the animation.
                 opening_file = "opening.ass"
                 run("-i", "opening.srt", opening_file)
                 ass = folder / opening_file
-                fade_ms = min(600, round(length * 500))
+                fade_ms = min(600, round(clip_length * 500))
                 lines = ass.read_text(encoding="utf-8-sig").splitlines()
                 for i, line in enumerate(lines):
                     if line.startswith("Dialogue:"):
@@ -331,6 +409,8 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
                     for future in futures:
                         future.cancel()
         post = ",".join(filters) or "null"
+        audio_input = (["-ss", f"{clip_start:.6f}", "-t", f"{clip_length:.6f}", "-i", str(audio)]
+                       if clip_start > 0 or clip_end < length else ["-i", str(audio)])
         if overlap:
             inputs = [arg for name in clips for arg in ("-i", name)]
             graph = []
@@ -340,11 +420,11 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
                 graph.append(f"{prev}[{i}:v]xfade=transition={blend}:duration={overlap/fps}:offset={offset}[x{i}]")
                 prev = f"[x{i}]"
             graph.append(f"{prev}{post}[out]")
-            video = [*inputs, "-i", str(audio), "-filter_complex", ";".join(graph),
+            video = [*inputs, *audio_input, "-filter_complex", ";".join(graph),
                      "-map", "[out]", "-map", f"{len(clips)}:a:0"]
         else:
             (folder / "clips.txt").write_text("\n".join(f"file '{c}'" for c in clips), encoding="ascii")
-            video = ["-f", "concat", "-safe", "1", "-i", "clips.txt", "-i", str(audio),
+            video = ["-f", "concat", "-safe", "1", "-i", "clips.txt", *audio_input,
                      "-map", "0:v:0", "-map", "1:a:0", "-vf", post]
         run(*video, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-c:a", "aac", "-b:a", "192k",
             "-shortest", "-movflags", "+faststart", "movie.mp4", step=(len(pictures), 0, total, total))
