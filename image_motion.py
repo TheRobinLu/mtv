@@ -17,7 +17,7 @@ from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel,
                                QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
 
-from appearance import ExportProgress, StatusLabel, app_icon, icon, open_file_dialog
+from appearance import ExportProgress, StatusLabel, app_icon, icon, open_file_dialog, save_file_dialog
 from mtv import tool
 
 EFFECTS = ("水波微漾", "窗帘轻摆", "星空闪烁", "细雨朦朦", "烟汽扰动", "长发飘逸", "枝叶摇曳")
@@ -1033,7 +1033,7 @@ class MotionDialog(QDialog):
         self.stop_preview()
         default = self.source.with_name(f"{self.source.stem}-{self.effect.currentText()}.{format}")
         file_filter = "MP4 (*.mp4)" if format == "mp4" else "WebP (*.webp)"
-        name, _ = QFileDialog.getSaveFileName(self, "导出微动素材", str(default), file_filter)
+        name, _ = save_file_dialog(self, "导出微动素材", str(default), file_filter)
         if not name:
             return
         if Path(name).resolve() == self.source.resolve():

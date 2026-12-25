@@ -428,6 +428,27 @@ class ProjectTests(unittest.TestCase):
             with patch.object(w, "can_replace", return_value=True):
                 w.close()
 
+    def test_save_dialog_remembers_selected_folder_for_next_dialog(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp) / "导出目录"
+            folder.mkdir()
+            project = folder / "项目.json"
+            w = Studio()
+            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
+                self.assertTrue(w.save_project())
+            w.title.setText("歌名")
+            with patch.object(QFileDialog, "getSaveFileName", return_value=("", "")) as dialog:
+                w.export()
+                self.assertEqual(dialog.call_args.args[2], str(folder / "MV-歌名.mp4"))
+            with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")) as dialog:
+                w.open_project()
+                self.assertEqual(dialog.call_args.args[2], str(folder))
+            with patch.object(QFileDialog, "getSaveFileName", return_value=("", "")) as dialog:
+                w.save_project(True)
+                self.assertEqual(dialog.call_args.args[2], str(folder / "项目.json"))
+            with patch.object(w, "can_replace", return_value=True):
+                w.close()
+
     def test_export_default_name_uses_song_title(self):
         w = Studio()
         w.title.setText("我的歌")

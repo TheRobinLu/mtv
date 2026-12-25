@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QFile
                                QLabel, QLineEdit, QMenuBar, QMessageBox, QPushButton, QTableWidget, QTableWidgetItem,
                                QVBoxLayout, QWidget)
 
-from appearance import ExportProgress, StatusLabel, app_icon, apply_theme, icon, open_file_dialog
+from appearance import ExportProgress, StatusLabel, app_icon, apply_theme, icon, open_file_dialog, save_file_dialog
 from asset_library import AssetLibrary
 from audio_editor import AudioEditor
 from image_motion import MotionDialog
@@ -20,9 +20,11 @@ from mtv import (ASPECT_RATIOS, FULL_LABEL, OPENING_DURATION, TEXT_EFFECTS, TONE
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 PROJECT_FILTER = "MTV 项目 (*.json)"
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.9.0"
 
 APP_CHANGES = """
+0.9.0:
+  - 默认文件夹设置
 0.8.0:
   - 优化用户界面
   - 增加分割导出功能
@@ -254,7 +256,7 @@ class Studio(QWidget):
     def save_project(self, save_as=False):
         path = self.project_path
         if save_as or not path:
-            name, _ = QFileDialog.getSaveFileName(self, "保存项目", str(path or ROOT / "MTV项目.json"), PROJECT_FILTER)
+            name, _ = save_file_dialog(self, "保存项目", str(path or ROOT / "MTV项目.json"), PROJECT_FILTER)
             if not name:
                 return False
             path = Path(name).resolve()
@@ -483,7 +485,7 @@ class Studio(QWidget):
     def export(self):
         title = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", self.title.text()).strip(" .")
         default = f"MV-{title}.mp4" if title else "MV.mp4"
-        path, _ = QFileDialog.getSaveFileName(self, "导出视频", str(ROOT / default), "MP4 (*.mp4)")
+        path, _ = save_file_dialog(self, "导出视频", str(ROOT / default), "MP4 (*.mp4)")
         if path:
             try:
                 rows = self.rows()

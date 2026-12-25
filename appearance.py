@@ -47,6 +47,24 @@ def open_file_dialog(parent, title, initial, file_filter, *, multiple=False):
     return result
 
 
+def save_file_dialog(parent, title, initial, file_filter):
+    settings = QSettings("MTVStudio", "LyricStudio")
+    previous = settings.value("last_open_directory", "", type=str)
+    initial_name = Path(str(initial)).name if initial else ""
+    if previous and Path(previous).is_dir():
+        directory = str(Path(previous) / initial_name) if initial_name else previous
+    else:
+        directory = str(initial)
+    result = QFileDialog.getSaveFileName(parent, title, directory, file_filter)
+    selected = result[0]
+    if selected:
+        settings.setValue("last_open_directory", str(Path(selected).resolve().parent))
+        settings.sync()
+        if settings.status() != settings.Status.NoError:
+            QMessageBox.warning(parent, "设置无法保存", "无法保存最近使用的文件夹。")
+    return result
+
+
 class StatusLabel(QLabel):
     def __init__(self, text):
         super().__init__(text)

@@ -9,7 +9,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout,
                                QLabel, QMessageBox, QPushButton, QVBoxLayout)
 
-from appearance import StatusLabel, app_icon, icon, open_file_dialog
+from appearance import StatusLabel, app_icon, icon, open_file_dialog, save_file_dialog
 from mtv import duration, tool
 
 
@@ -140,7 +140,7 @@ class AudioEditor(QDialog):
             start, end = self.selected_range()
         except ValueError as exc:
             return self.error(exc)
-        name, _ = QFileDialog.getSaveFileName(
+        name, _ = save_file_dialog(
             self, "另存裁剪音频", str(self.source.with_name(self.source.stem + "-裁剪.mp3")), "MP3 音频 (*.mp3)")
         if not name:
             return
