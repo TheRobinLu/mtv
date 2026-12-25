@@ -2,17 +2,21 @@ import json
 import os
 import re
 import tempfile
+import threading
 import unittest
 from html import unescape
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from PIL import Image
 from PySide6.QtCore import QPoint, QSettings, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMenuBar, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QMenuBar, QMessageBox, QPushButton
 
-from appearance import StatusLabel
+from appearance import StatusLabel, open_file_dialog
+from asset_library import AssetLibrary
+from audio_editor import AudioEditor
 from image_motion import MotionDialog
 from studio import APP_VERSION, Job, Studio
 
@@ -25,6 +29,17 @@ class ProjectTests(unittest.TestCase):
         media = patch("studio.QMediaPlayer.setSource")
         media.start()
         cls.addClassCleanup(media.stop)
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        settings = QSettings(str(Path(temp.name) / "settings.ini"), QSettings.Format.IniFormat)
+        settings_patch = patch("appearance.QSettings", return_value=settings)
+        settings_patch.start()
+        self.addCleanup(settings_patch.stop)
+        project_settings_patch = patch("studio.QSettings", return_value=settings)
+        project_settings_patch.start()
+        self.addCleanup(project_settings_patch.stop)
 
     def test_file_status_click_uses_default_app_and_reports_open_failure(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -93,6 +108,132 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(w.project_data(Path(tempfile.gettempdir())), state)
         w.close()
 
+    def test_tools_menu_opens_material_motion(self):
+        w = Studio()
+        w.show()
+        menu = next(action.menu() for action in w.findChild(QMenuBar).actions() if action.text() == "工具")
+        action = next(action for action in menu.actions() if action.text() == "素材动效…")
+        action.trigger()
+        self.app.processEvents()
+        motion = w.motion_dialog
+        self.assertEqual(motion.windowTitle(), "素材动效")
+        self.assertTrue(motion.isVisible())
+        self.assertFalse(motion.isModal())
+        self.assertTrue(w.isEnabled())
+        QTest.keyClicks(w.title, "Song")
+        self.assertEqual(w.title.text(), "Song")
+        motion.effect.setCurrentIndex(1)
+        action.trigger()
+        self.assertIs(w.motion_dialog, motion)
+        self.assertEqual(motion.effect.currentIndex(), 1)
+        motion.reject()
+        self.assertIsNone(w.motion_dialog)
+        action.trigger()
+        reopened = w.motion_dialog
+        self.assertIsNot(reopened, motion)
+        self.app.processEvents()
+        self.assertIs(w.motion_dialog, reopened)
+        with patch.object(w, "can_replace", return_value=True):
+            w.close()
+
+    def test_main_window_waits_for_motion_export_before_closing(self):
+        w = Studio()
+        w.show()
+        w.open_motion_tool()
+        motion = w.motion_dialog
+        motion.timer.start(1000)
+        job = Mock()
+        job.isRunning.return_value = True
+        motion.job = job
+        with patch.object(QMessageBox, "warning") as warning:
+            self.assertFalse(w.close())
+        warning.assert_called_once()
+        self.assertTrue(w.isVisible())
+        self.assertTrue(motion.isVisible())
+        job.isRunning.return_value = False
+        self.assertTrue(w.close())
+        self.assertFalse(w.isVisible())
+        self.assertFalse(motion.isVisible())
+        self.assertFalse(motion.timer.isActive())
+
+    def test_open_dialogs_share_directory_across_tools_and_restarts(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            settings_path = root / "settings.ini"
+            folders = [root / name for name in ("project", "motion", "audio", "asset", "replacement")]
+            for folder in folders:
+                folder.mkdir()
+            project_file = folders[0] / "project.json"
+            image = folders[1] / "image.png"
+            audio = folders[2] / "audio.mp3"
+            asset = folders[3] / "asset.png"
+            replacement = folders[4] / "new.png"
+            for path in (image, asset, replacement):
+                Image.new("RGB", (64, 32), "red").save(path)
+            audio.touch()
+            with patch("appearance.QSettings",
+                       side_effect=lambda *args: QSettings(str(settings_path), QSettings.Format.IniFormat)):
+                w = Studio()
+                project_file.write_text(json.dumps(w.project_data(folders[0])), encoding="utf-8")
+                with patch.object(QFileDialog, "getOpenFileName", return_value=(str(project_file), "")) as picker:
+                    w.open_project()
+                    self.assertEqual(picker.call_args.args[2], str(Path(__file__).resolve().parent))
+                motion = MotionDialog(None)
+                with patch.object(QFileDialog, "getOpenFileName", return_value=(str(image), "")) as picker:
+                    motion.open_photo()
+                    self.assertEqual(picker.call_args.args[2], str(folders[0]))
+                editor = AudioEditor(None)
+                with patch.object(QFileDialog, "getOpenFileName", return_value=(str(audio), "")) as picker, \
+                     patch("audio_editor.duration", return_value=3), patch.object(editor.player, "setSource"):
+                    editor.open_audio()
+                    self.assertEqual(picker.call_args.args[2], str(folders[1]))
+                library = AssetLibrary(w)
+                with patch.object(QFileDialog, "getOpenFileNames", return_value=([str(asset)], "")) as picker:
+                    library.add_files()
+                    self.assertEqual(picker.call_args.args[2], str(folders[2]))
+                library.list.setCurrentRow(0)
+                with patch.object(QFileDialog, "getOpenFileName", return_value=(str(replacement), "")) as picker, \
+                     patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+                    library.replace_selected()
+                    self.assertEqual(picker.call_args.args[2], str(folders[3]))
+                library.close()
+                with patch.object(QFileDialog, "getOpenFileNames", return_value=([str(image)], "")) as picker:
+                    w.pick_images()
+                    self.assertEqual(picker.call_args.args[2], str(folders[4]))
+                with patch.object(QFileDialog, "getOpenFileName", return_value=(str(audio), "")) as picker:
+                    w.pick("audio", "Audio (*.mp3)")
+                    self.assertEqual(picker.call_args.args[2], str(folders[1]))
+                editor.reject()
+                motion.reject()
+                with patch.object(w, "can_replace", return_value=True):
+                    w.close()
+                restarted = Studio()
+                with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")) as picker:
+                    restarted.pick("audio", "Audio (*.mp3)")
+                    restarted.open_project()
+                    self.assertEqual([call.args[2] for call in picker.call_args_list],
+                                     [str(folders[2]), str(folders[2])])
+                restarted.close()
+                settings = QSettings(str(settings_path), QSettings.Format.IniFormat)
+                settings.setValue("last_open_directory", str(root / "missing"))
+                settings.sync()
+                with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")) as picker:
+                    open_file_dialog(None, "打开", str(root), "All (*)")
+                    self.assertEqual(picker.call_args.args[2], str(root))
+
+    def test_open_dialog_reports_settings_write_failure(self):
+        settings = Mock()
+        settings.value.return_value = ""
+        settings.status.return_value = QSettings.Status.AccessError
+        settings.Status = QSettings.Status
+        with tempfile.TemporaryDirectory() as temp, \
+             patch("appearance.QSettings", return_value=settings), \
+             patch.object(QFileDialog, "getOpenFileName", return_value=(str(Path(temp) / "image.png"), "")), \
+             patch.object(QMessageBox, "warning") as warning:
+            result = open_file_dialog(None, "打开", "", "All (*)")
+        self.assertTrue(result[0].endswith("image.png"))
+        warning.assert_called_once()
+
     def test_tools_menu_opens_audio_editor_without_changing_project(self):
         w = Studio()
         state = w.project_data(Path(tempfile.gettempdir()))
@@ -138,6 +279,7 @@ class ProjectTests(unittest.TestCase):
                 w.effect_boxes["tone"].setCurrentText("冷色")
                 self.assertEqual(w.effect_boxes["tone"].currentText(), "冷色")
                 state = w.project_data(folder)
+                self.assertNotIn("motion", state["effects"])
                 project = folder / "测试.json"
                 with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project), "")):
                     self.assertTrue(w.save_project())
@@ -164,12 +306,14 @@ class ProjectTests(unittest.TestCase):
                 legacy = dict(state)
                 del legacy["image_cues"]
                 legacy["effects"] = dict(legacy["effects"])
+                legacy["effects"]["motion"] = "缓慢拉远"
                 del legacy["effects"]["aspect"]
                 legacy_path = folder / "legacy.json"
                 legacy_path.write_text(json.dumps(legacy, ensure_ascii=False), encoding="utf-8")
                 w.open_project(str(legacy_path))
                 self.assertEqual(w.image_selections(), [None])
                 self.assertEqual(w.effect_boxes["aspect"].currentText(), "竖屏 9:16")
+                self.assertNotIn("motion", w.project_data(folder)["effects"])
                 w.close()
 
     def test_replacing_images_requires_confirmation_before_removing_cues(self):
@@ -200,47 +344,58 @@ class ProjectTests(unittest.TestCase):
             with patch.object(QFileDialog, "getOpenFileNames", return_value=([str(image)], "")) as picker:
                 w.pick_images()
             self.assertIn("*.gif", picker.call_args.args[3])
+            self.assertIn("*.mp4", picker.call_args.args[3])
             self.assertEqual(w.images, [image.resolve()])
             with patch.object(w, "can_replace", return_value=True):
                 w.close()
 
-    def test_loading_timeline_restores_images_and_respects_cancel(self):
-        from mtv import save_csv
+    def test_timeline_csv_buttons_are_removed(self):
+        w = Studio()
+        labels = {button.text() for button in w.findChildren(QPushButton)}
+        self.assertFalse({"打开时间轴", "保存时间轴"} & labels)
+        self.assertTrue({"试听所选行", "暂停", "导出 MP4"} <= labels)
+        w.close()
 
-        with tempfile.TemporaryDirectory() as temp:
-            folder = Path(temp)
-            first, second, other, audio = (folder / name for name in ("first.png", "second.png", "other.png", "audio.wav"))
-            for path in (first, second, other, audio):
-                path.touch()
-            timeline = folder / "timeline.csv"
-            save_csv(timeline, [(0, 1, "一"), (1, 2, "二")], [None, second], first)
-            w = Studio()
-            w.audio = audio
-            w.images = [other]
-            w.fill([(0, 1, "旧")], [other])
-            with patch("studio.duration", return_value=3):
-                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.No):
-                    w.read_rows(timeline)
-                self.assertEqual(w.image_selections(), [other])
-                with patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
-                    w.read_rows(timeline)
-            self.assertEqual(w.images, [first, other, second])
-            self.assertEqual(w.image_selections(), [None, second])
-            with patch.object(w, "can_replace", return_value=True):
-                w.close()
-
-    def test_saving_timeline_displays_file_link(self):
-        with tempfile.TemporaryDirectory() as temp:
-            path = Path(temp) / "时间轴.csv"
-            w = Studio()
-            with patch.object(QFileDialog, "getSaveFileName", return_value=(str(path), "")), \
-                 patch.object(w, "rows", return_value=[(0, 1, "歌词")]), \
-                 patch.object(w, "image_selections", return_value=[None]):
-                w.save()
-            self.assertTrue(path.is_file())
-            self.assertIn("<a href=", w.status.text())
-            self.assertIn("时间轴.csv", w.status.text())
-            w.close()
+    def test_video_export_progress_is_hidden_on_success_and_error(self):
+        w = Studio()
+        w.show()
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                gate = threading.Event()
+                done = Mock()
+                def work():
+                    w.job.progress.emit(37)
+                    if not gate.wait(5):
+                        raise RuntimeError("test timed out")
+                    if fail:
+                        raise ValueError("export failed")
+                    return "done"
+                try:
+                    with patch.object(QMessageBox, "warning") as warning:
+                        w.run_job("正在生成视频…", work, done, show_progress=True)
+                        for _ in range(100):
+                            self.app.processEvents()
+                            if w.export_progress.value() == 37:
+                                break
+                            QTest.qWait(10)
+                        self.assertFalse(w.export_progress.isHidden())
+                        self.assertEqual(w.export_progress.value(), 37)
+                        gate.set()
+                        self.assertTrue(w.job.wait(5000))
+                        self.app.processEvents()
+                        self.assertTrue(w.export_progress.isHidden())
+                        self.assertTrue(w.isEnabled())
+                        if fail:
+                            done.assert_not_called()
+                            self.assertIn("export failed", warning.call_args.args[2])
+                        else:
+                            done.assert_called_once_with("done")
+                            warning.assert_not_called()
+                finally:
+                    gate.set()
+                    if w.job:
+                        w.job.wait(5000)
+        w.close()
 
     def test_export_uses_selected_lyric_start_times(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -257,10 +412,12 @@ class ProjectTests(unittest.TestCase):
             w.effect_boxes["aspect"].setCurrentText("横屏 16:9")
             with patch.object(QFileDialog, "getSaveFileName", return_value=(str(folder / "output.mp4"), "")), \
                  patch("studio.duration", return_value=3), patch("studio.render") as render, \
-                 patch.object(w, "run_job") as run:
+                 patch.object(w, "run_job") as run, patch.object(w, "job", Mock()):
                 w.export()
                 run.call_args.args[1]()
                 run.call_args.args[2](None)
+                self.assertEqual(render.call_args.kwargs["progress"], w.job.progress.emit)
+                self.assertTrue(run.call_args.kwargs["show_progress"])
             self.assertIn("<a href=", w.status.text())
             self.assertIn("output.mp4", w.status.text())
             self.assertEqual(render.call_args.kwargs["image_changes"], [(1.7, second)])

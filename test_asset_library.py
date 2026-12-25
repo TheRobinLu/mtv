@@ -26,6 +26,9 @@ class AssetLibraryTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         settings = QSettings(str(self.root / "settings.ini"), QSettings.Format.IniFormat)
+        settings_patch = patch("appearance.QSettings", return_value=settings)
+        settings_patch.start()
+        self.addCleanup(settings_patch.stop)
         with patch("studio.QSettings", return_value=settings):
             self.project = Studio()
         self.addCleanup(self.close_project)
@@ -195,3 +198,33 @@ class AssetLibraryTests(unittest.TestCase):
             self.assertEqual(Path(source.call_args.args[0].toLocalFile()), audio)
             play.assert_called_once()
             self.assertIsNone(self.window.image.source)
+
+    def test_video_assets_preview_replace_and_persist(self):
+        video, image = self.root / "clip.mp4", self.root / "replacement.png"
+        video.touch()
+        image.touch()
+        self.add([video])
+        self.assertEqual(self.project.images, [video])
+        self.project.fill([(0, 1, "歌词")], [video])
+        with patch.object(self.window.player, "setSource") as source, \
+             patch.object(self.window.player, "play") as play:
+            self.select("视频", video)
+            self.assertIs(self.window.views.currentWidget(), self.window.video)
+            self.assertEqual(Path(source.call_args.args[0].toLocalFile()), video)
+            self.assertTrue(self.window.audio.isMuted())
+            play.assert_called_once()
+        project_file = self.root / "video-project.json"
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(str(project_file), "")):
+            self.assertTrue(self.project.save_project())
+        self.project.new_project()
+        self.project.open_project(str(project_file))
+        self.assertEqual(self.project.images, [video])
+        self.assertEqual(self.project.image_selections(), [video])
+        self.window.refresh_list()
+        with patch.object(self.window.player, "setSource"), patch.object(self.window.player, "play"):
+            self.select("视频", video)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(image), "")), \
+             patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Yes):
+            self.window.replace_selected()
+        self.assertEqual(self.project.images, [image])
+        self.assertEqual(self.project.image_selections(), [image])

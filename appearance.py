@@ -2,10 +2,10 @@ from functools import lru_cache
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, Qt, QUrl
+from PySide6.QtCore import QByteArray, QSettings, Qt, QUrl
 from PySide6.QtGui import QDesktopServices, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QLabel, QMessageBox
+from PySide6.QtWidgets import QFileDialog, QLabel, QMessageBox, QProgressBar
 
 
 _PATHS = {
@@ -31,6 +31,22 @@ _PATHS = {
 }
 
 
+def open_file_dialog(parent, title, initial, file_filter, *, multiple=False):
+    settings = QSettings("MTVStudio", "LyricStudio")
+    previous = settings.value("last_open_directory", "", type=str)
+    directory = previous if previous and Path(previous).is_dir() else initial
+    picker = QFileDialog.getOpenFileNames if multiple else QFileDialog.getOpenFileName
+    result = picker(parent, title, directory, file_filter)
+    selected = result[0]
+    if selected:
+        path = selected[0] if multiple else selected
+        settings.setValue("last_open_directory", str(Path(path).resolve().parent))
+        settings.sync()
+        if settings.status() != settings.Status.NoError:
+            QMessageBox.warning(parent, "设置无法保存", "无法保存最近使用的文件夹。")
+    return result
+
+
 class StatusLabel(QLabel):
     def __init__(self, text):
         super().__init__(text)
@@ -50,6 +66,21 @@ class StatusLabel(QLabel):
             QMessageBox.warning(self, "无法打开文件", "文件不存在或无法访问。")
         elif not QDesktopServices.openUrl(url):
             QMessageBox.warning(self, "无法打开文件", "无法使用系统默认程序打开此文件。")
+
+
+class ExportProgress(QProgressBar):
+    def __init__(self):
+        super().__init__()
+        self.setRange(0, 100)
+        self.setFixedWidth(180)
+        self.hide()
+
+    def update_progress(self, value):
+        if value < 0:
+            self.setRange(0, 0)
+        else:
+            self.setRange(0, 100)
+            self.setValue(value)
 
 
 @lru_cache(maxsize=1)

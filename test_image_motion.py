@@ -2,22 +2,484 @@ import os
 import json
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
 from PIL import Image, ImageDraw
-from PySide6.QtCore import QPoint, Qt
+from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
-from image_motion import (AnimatedSource, EFFECTS, FRAMES, Motion, MotionDialog,
-                          export_animated_webp, export_mp4, export_webp, motion_device, mp4_encoder)
+from image_motion import (AnimatedSource, EFFECTS, FRAMES, FPS, PAN_EFFECT, PAN_FPS, PAN_MAX_FRAMES,
+                          Motion, MotionDialog, PanFrame, PanMotion, VideoSource,
+                          export_animated_webp, export_frames, export_mp4, export_webp, motion_device, mp4_encoder)
 from mtv import tool
 
 
 class MotionTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        settings = QSettings(str(Path(temp.name) / "settings.ini"), QSettings.Format.IniFormat)
+        settings_patch = patch("appearance.QSettings", return_value=settings)
+        settings_patch.start()
+        self.addCleanup(settings_patch.stop)
+
+    def test_parallel_pan_frames_preserve_order_and_report_failures(self):
+        pixels = np.zeros((40, 100, 4), dtype=np.uint8)
+        pixels[:, :, 0] = np.arange(100)
+        pixels[:, :, 3] = 255
+        motion = PanMotion(Image.fromarray(pixels), PanFrame(0, 0, 1), PanFrame(1, 0, 1), 8)
+        original = motion.frame
+        expected = [original(i).tobytes() for i in range(motion.frame_count)]
+        barrier = threading.Barrier(2)
+        def frame(i):
+            if i < 2:
+                barrier.wait(timeout=5)
+            return original(i)
+        with patch("image_motion.os.cpu_count", return_value=4), patch.object(motion, "frame", side_effect=frame):
+            self.assertEqual([frame.tobytes() for frame in export_frames(motion, parallel=True)], expected)
+
+        def fail(i):
+            if i == 2:
+                raise ValueError("frame failed")
+            return original(i)
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "output.mp4"
+            output.write_bytes(b"existing")
+            with patch("image_motion.os.cpu_count", return_value=4), patch.object(motion, "frame", side_effect=fail):
+                with self.assertRaisesRegex(ValueError, "frame failed"):
+                    export_mp4(motion, output)
+            self.assertEqual(output.read_bytes(), b"existing")
+
+    def test_parallel_cpu_effect_frames_match_serial_output(self):
+        photo = Image.new("RGBA", (90, 60), (25, 50, 75, 255))
+        ImageDraw.Draw(photo).rectangle((20, 10, 70, 50), fill=(120, 80, 40, 255))
+        for effect in EFFECTS:
+            with self.subTest(effect=effect):
+                motion = Motion(photo, Image.new("L", photo.size, 255), effect, 70)
+                expected = [motion.frame(i).tobytes() for i in range(motion.frame_count)]
+                with patch("image_motion.os.cpu_count", return_value=4):
+                    actual = [frame.tobytes() for frame in export_frames(motion, parallel=True)]
+                self.assertEqual(actual, expected)
+
+    def test_pan_duration_frame_limits_and_400_frame_exports(self):
+        pixels = np.zeros((80, 1600, 4), dtype=np.uint8)
+        pixels[:, :, 0] = np.arange(1600) % 256
+        pixels[:, :, 3] = 255
+        photo = Image.fromarray(pixels)
+        start, end = PanFrame(0, 0, 1), PanFrame(1, 0, 1)
+        for value in (0, 2, PAN_MAX_FRAMES + 1, 2.5):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                PanMotion(photo, start, end, value)
+        shortest = PanMotion(photo, start, end, 3)
+        self.assertNotEqual(shortest.frame(0).tobytes(), shortest.frame(1).tobytes())
+        np.testing.assert_array_equal(shortest.frame(0), shortest.frame(2))
+        motion = PanMotion(photo, start, end, 400, round_trip=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            webp, mp4 = Path(tmp) / "pan.webp", Path(tmp) / "pan.mp4"
+            webp_progress = []
+            export_webp(motion, webp, progress=webp_progress.append)
+            self.assertEqual((webp_progress[0], webp_progress[-1]), (0, 100))
+            self.assertEqual(webp_progress, sorted(webp_progress))
+            self.assertTrue(any(0 < value < 100 for value in webp_progress))
+            with Image.open(webp) as output:
+                total_ms = 0
+                for index in range(output.n_frames):
+                    output.seek(index)
+                    output.load()
+                    total_ms += output.info["duration"]
+                self.assertTrue(output.is_animated)
+                self.assertAlmostEqual(total_ms, 400000 / PAN_FPS, delta=3)
+                np.testing.assert_array_equal(output.convert("RGBA"), motion.frame(399))
+            mp4_progress = []
+            export_mp4(motion, mp4, progress=mp4_progress.append)
+            self.assertEqual((mp4_progress[0], mp4_progress[-1]), (0, 100))
+            self.assertEqual(mp4_progress, sorted(mp4_progress))
+            info = json.loads(subprocess.check_output(
+                [tool("ffprobe"), "-v", "error", "-count_frames", "-select_streams", "v:0",
+                 "-show_entries", "stream=nb_read_frames,duration,r_frame_rate", "-of", "json", str(mp4)]))["streams"][0]
+            self.assertEqual(int(info["nb_read_frames"]), 400)
+            self.assertEqual(info["r_frame_rate"], f"{PAN_FPS}/1")
+            self.assertAlmostEqual(float(info["duration"]), 400 / PAN_FPS, delta=.002)
+
+    def test_pan_duration_units_preserve_frames_and_export_seconds(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.png"
+            Image.new("RGBA", (320, 160), "red").save(path)
+            dialog = MotionDialog(None)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.open_photo()
+            dialog.effect.setCurrentText(PAN_EFFECT)
+            dialog.show()
+            app.processEvents()
+            self.assertEqual(dialog.pan_duration.value(), 48)
+            self.assertEqual(dialog.pan_seconds.value(), 2)
+            dialog.preview()
+            dialog.pan_duration_unit.setCurrentText("秒")
+            self.assertTrue(dialog.timer.isActive())
+            self.assertIs(dialog.pan_duration_stack.currentWidget(), dialog.pan_seconds)
+            dialog.pan_seconds.lineEdit().setFocus()
+            dialog.pan_seconds.lineEdit().selectAll()
+            QTest.keyClicks(dialog.pan_seconds.lineEdit(), "1.250")
+            with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")) as picker:
+                QTest.keyClick(dialog.pan_seconds.lineEdit(), Qt.Key.Key_Return)
+                picker.assert_not_called()
+            self.assertFalse(dialog.timer.isActive())
+            self.assertEqual(dialog.pan_duration.value(), 30)
+            self.assertEqual(dialog.motion().frame_count, 30)
+            mp4 = Path(tmp) / "seconds.mp4"
+            export_mp4(dialog.motion(), mp4)
+            stream = json.loads(subprocess.check_output(
+                [tool("ffprobe"), "-v", "error", "-count_frames", "-select_streams", "v:0",
+                 "-show_entries", "stream=nb_read_frames,duration", "-of", "json", str(mp4)]))["streams"][0]
+            self.assertEqual(int(stream["nb_read_frames"]), 30)
+            self.assertAlmostEqual(float(stream["duration"]), 1.25, delta=.002)
+            dialog.pan_duration_unit.setCurrentText("帧")
+            dialog.pan_duration.lineEdit().setFocus()
+            dialog.pan_duration.lineEdit().selectAll()
+            QTest.keyClicks(dialog.pan_duration.lineEdit(), "49")
+            with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")) as picker:
+                QTest.keyClick(dialog.pan_duration.lineEdit(), Qt.Key.Key_Return)
+                picker.assert_not_called()
+            self.assertEqual(dialog.pan_seconds.value(), 2.042)
+            dialog.pan_duration_unit.setCurrentText("秒")
+            self.assertEqual(dialog.pan_duration.value(), 49)
+            dialog.pan_seconds.setValue(1.020)
+            self.assertEqual((dialog.pan_duration.value(), dialog.pan_seconds.value()), (24, 1.0))
+            dialog.pan_seconds.setValue(1.021)
+            self.assertEqual((dialog.pan_duration.value(), dialog.pan_seconds.value()), (25, 1.042))
+            dialog.pan_seconds.setValue(0.125)
+            self.assertEqual(dialog.pan_duration.value(), 3)
+            dialog.pan_seconds.setValue(1000)
+            self.assertEqual(dialog.pan_duration.value(), PAN_MAX_FRAMES)
+            dialog.pan_duration_unit.setCurrentText("帧")
+            self.assertEqual(dialog.pan_duration.value(), PAN_MAX_FRAMES)
+            dialog.reject()
+
+    def test_pan_crops_at_selected_positions_and_returns_to_first_frame(self):
+        pixels = np.zeros((160, 320, 4), dtype=np.uint8)
+        pixels[:, :, 0] = np.arange(320) % 256
+        pixels[:, :, 3] = 255
+        photo = Image.fromarray(pixels)
+        motion = PanMotion(photo, PanFrame(.2, 0, 1), PanFrame(.8, 0, 1), 2 * PAN_FPS)
+        self.assertEqual(motion.photo.size, (90, 160))
+        self.assertEqual(motion.frame_count, 2 * PAN_FPS)
+        self.assertEqual(motion.frame(0).getpixel((0, 0))[0], 46)
+        self.assertEqual(motion.frame(PAN_FPS).getpixel((0, 0))[0], 184)
+        self.assertGreater(motion.frame(PAN_FPS // 2).getpixel((0, 0))[0], 46)
+        self.assertLess(motion.frame(PAN_FPS + PAN_FPS // 2).getpixel((0, 0))[0], 184)
+        np.testing.assert_array_equal(motion.frame(motion.frame_count - 1), motion.frame(0))
+        np.testing.assert_array_equal(motion.frame(motion.frame_count), motion.frame(0))
+        for start, end in ((PanFrame(.5, 0, 1), PanFrame(.5, 0, 1)),
+                           (PanFrame(-.1, 0, 1), PanFrame(1, 0, 1)),
+                           (PanFrame(0, .8, .5), PanFrame(1, 0, 1))):
+            with self.subTest(start=start, end=end), self.assertRaises(ValueError):
+                PanMotion(photo, start, end, 2 * FPS)
+        with self.assertRaises(ValueError):
+            PanMotion(Image.new("RGBA", (90, 160)), PanFrame(0, 0, 1), PanFrame(1, 0, 1), 2 * FPS)
+
+    def test_pan_eases_at_start_end_and_round_trip_turn(self):
+        pixels = np.zeros((160, 320, 4), dtype=np.uint8)
+        pixels[:, :, 0] = np.arange(320) % 256
+        pixels[:, :, 3] = 255
+        photo = Image.fromarray(pixels)
+        start, end = PanFrame(.2, 0, 1), PanFrame(.8, 0, 1)
+        single = PanMotion(photo, start, end, 21, round_trip=False)
+        positions = [single.frame(i).getpixel((0, 0))[0] for i in range(single.frame_count)]
+        self.assertEqual((positions[0], positions[-1]), (46, 184))
+        self.assertEqual(positions, sorted(positions))
+        self.assertLess(positions[2] - positions[0], positions[10] - positions[8])
+        self.assertLess(positions[20] - positions[18], positions[10] - positions[8])
+
+        trip = PanMotion(photo, start, end, 41)
+        positions = [trip.frame(i).getpixel((0, 0))[0] for i in range(trip.frame_count)]
+        self.assertEqual((positions[0], positions[20], positions[40]), (46, 184, 46))
+        self.assertEqual(positions[:21], sorted(positions[:21]))
+        self.assertEqual(positions[20:], sorted(positions[20:], reverse=True))
+        self.assertLess(positions[2] - positions[0], positions[10] - positions[8])
+        self.assertLess(positions[20] - positions[18], positions[10] - positions[8])
+        self.assertLess(positions[20] - positions[22], positions[28] - positions[30])
+        self.assertLess(positions[38] - positions[40], positions[28] - positions[30])
+        np.testing.assert_array_equal(trip.frame(0), trip.frame(41))
+
+    def test_pan_export_webp_and_mp4_use_portrait_crop_and_round_trip_duration(self):
+        pixels = np.zeros((160, 320, 4), dtype=np.uint8)
+        pixels[:, :, 0] = np.arange(320) % 256
+        pixels[:, :, 3] = 255
+        motion = PanMotion(Image.fromarray(pixels), PanFrame(0, 0, 1), PanFrame(1, 0, 1), 2 * PAN_FPS)
+        with tempfile.TemporaryDirectory() as tmp:
+            webp, mp4 = Path(tmp) / "pan.webp", Path(tmp) / "pan.mp4"
+            export_webp(motion, webp)
+            with Image.open(webp) as output:
+                self.assertTrue(output.is_animated)
+                self.assertEqual(output.size, (90, 160))
+                elapsed = 0
+                frames = []
+                for index in range(output.n_frames):
+                    output.seek(index)
+                    output.load()
+                    elapsed += output.info["duration"]
+                    frames.append(output.convert("RGBA"))
+                self.assertAlmostEqual(elapsed, 2000, delta=3)
+                np.testing.assert_array_equal(frames[0], frames[-1])
+                self.assertEqual(max(frame.getpixel((0, 0))[0] for frame in frames), 230)
+            export_mp4(motion, mp4)
+            probe = json.loads(subprocess.check_output(
+                [tool("ffprobe"), "-v", "error", "-show_streams", "-show_format", "-of", "json", str(mp4)]))
+            self.assertEqual((probe["streams"][0]["width"], probe["streams"][0]["height"]), (90, 160))
+            self.assertAlmostEqual(float(probe["format"]["duration"]), 2, places=2)
+
+    def test_one_way_pan_reaches_endpoint_in_webp_and_mp4(self):
+        pixels = np.zeros((160, 320, 4), dtype=np.uint8)
+        pixels[:, :, 0] = np.arange(320) % 256
+        pixels[:, :, 3] = 255
+        motion = PanMotion(Image.fromarray(pixels), PanFrame(.2, 0, 1), PanFrame(.8, 0, 1),
+                           2 * PAN_FPS, round_trip=False)
+        positions = [motion.frame(i).getpixel((0, 0))[0] for i in range(motion.frame_count)]
+        self.assertEqual((positions[0], positions[-1]), (46, 184))
+        self.assertEqual(positions, sorted(positions))
+        self.assertEqual(motion.frame(motion.frame_count).getpixel((0, 0))[0], 46)
+        with tempfile.TemporaryDirectory() as tmp:
+            webp, mp4 = Path(tmp) / "pan.webp", Path(tmp) / "pan.mp4"
+            export_webp(motion, webp)
+            with Image.open(webp) as output:
+                self.assertEqual(output.info["loop"], 0)
+                frames, elapsed = [], 0
+                for index in range(output.n_frames):
+                    output.seek(index)
+                    output.load()
+                    elapsed += output.info["duration"]
+                    frames.append(output.convert("RGBA"))
+                self.assertAlmostEqual(elapsed, 2000, delta=3)
+                self.assertEqual((frames[0].getpixel((0, 0))[0], frames[-1].getpixel((0, 0))[0]), (46, 184))
+            export_mp4(motion, mp4)
+            raw = subprocess.check_output(
+                [tool("ffmpeg"), "-v", "error", "-i", str(mp4),
+                 "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            frames = np.frombuffer(raw, np.uint8).reshape(-1, 160, 90, 3)
+            self.assertEqual(len(frames), 2 * PAN_FPS)
+            self.assertAlmostEqual(int(frames[0, 0, 0, 0]), 46, delta=5)
+            self.assertAlmostEqual(int(frames[-1, 0, 0, 0]), 184, delta=5)
+
+    def test_pan_moves_and_zooms_between_independent_frames(self):
+        pixels = np.zeros((160, 320, 4), dtype=np.uint8)
+        pixels[:, :, 0] = np.arange(320) % 256
+        pixels[:, :, 1] = np.arange(160)[:, None]
+        pixels[:, :, 3] = 255
+        photo = Image.fromarray(pixels)
+        start, end = PanFrame(.1, .1, .5), PanFrame(.8, .4, .4)
+        motion = PanMotion(photo, start, end, PAN_FPS, round_trip=False)
+        first = motion.frame(0)
+        middle = motion.frame(5)
+        last = motion.frame(PAN_FPS - 1)
+        self.assertEqual(first.size, (90, 160))
+        for frame, expected in ((first, (50, 56)), (last, (245, 96))):
+            red, green, _, _ = frame.getpixel((45, 80))
+            self.assertAlmostEqual(red, expected[0], delta=2)
+            self.assertAlmostEqual(green, expected[1], delta=2)
+        first_span = first.getpixel((45, 120))[1] - first.getpixel((45, 40))[1]
+        last_span = last.getpixel((45, 120))[1] - last.getpixel((45, 40))[1]
+        self.assertAlmostEqual(first_span, 40, delta=2)
+        self.assertAlmostEqual(last_span, 32, delta=2)
+        self.assertGreater(middle.getpixel((45, 80))[0], first.getpixel((45, 80))[0])
+        self.assertLess(middle.getpixel((45, 80))[1], last.getpixel((45, 80))[1])
+        PanMotion(photo, PanFrame(.2, 0, .5), PanFrame(.2, 0, .8), FPS)
+        reverse = PanMotion(photo, end, start, PAN_FPS, round_trip=True)
+        np.testing.assert_array_equal(reverse.frame(0), last)
+        np.testing.assert_array_equal(reverse.frame(PAN_FPS // 2), first)
+        np.testing.assert_array_equal(reverse.frame(PAN_FPS - 1), last)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "zoom.webp"
+            export_webp(motion, path)
+            with Image.open(path) as output:
+                self.assertEqual(output.size, (90, 160))
+                output.seek(output.n_frames - 1)
+                np.testing.assert_array_equal(output.convert("RGBA"), last)
+            mp4 = Path(tmp) / "zoom.mp4"
+            export_mp4(motion, mp4)
+            raw = subprocess.check_output(
+                [tool("ffmpeg"), "-v", "error", "-i", str(mp4),
+                 "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            frames = np.frombuffer(raw, np.uint8).reshape(-1, 160, 90, 3)
+            self.assertEqual(len(frames), PAN_FPS)
+            for frame, expected in ((frames[0], (50, 56)), (frames[-1], (245, 96))):
+                self.assertAlmostEqual(int(frame[80, 45, 0]), expected[0], delta=5)
+                self.assertAlmostEqual(int(frame[80, 45, 1]), expected[1], delta=5)
+
+    def test_pan_drag_moves_and_resizes_each_frame_within_image(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.png"
+            Image.new("RGBA", (320, 160), "red").save(path)
+            dialog = MotionDialog(None)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.open_photo()
+            dialog.effect.setCurrentText(PAN_EFFECT)
+            dialog.show()
+            app.processEvents()
+            canvas = dialog.canvas
+
+            def drag(start, end):
+                QTest.mousePress(canvas, Qt.MouseButton.LeftButton, pos=QPoint(*start))
+                event = QMouseEvent(QEvent.Type.MouseMove, QPointF(*end), QPointF(*end), Qt.MouseButton.NoButton,
+                                    Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier)
+                QApplication.sendEvent(canvas, event)
+                QTest.mouseRelease(canvas, Qt.MouseButton.LeftButton, pos=QPoint(*end))
+
+            drag((1, 1), (23, 41))
+            start = canvas.pan_frames[0]
+            self.assertLess(start.height, 1)
+            self.assertGreater(start.y, 0)
+            drag((55, 100), (95, 70))
+            moved = canvas.pan_frames[0]
+            self.assertGreater(moved.x, start.x)
+            self.assertLess(moved.y, start.y)
+            self.assertAlmostEqual(moved.height, start.height)
+            self.assertEqual(dialog.pan_start.value(), round(moved.x * 100))
+            dialog.pan_target.setCurrentIndex(1)
+            drag((230, 1), (260, 45))
+            end = canvas.pan_frames[1]
+            self.assertLess(end.height, 1)
+            drag((285, 100), (250, 80))
+            moved_end = canvas.pan_frames[1]
+            self.assertLess(moved_end.x, end.x)
+            self.assertLess(moved_end.y, end.y)
+            self.assertEqual(canvas.pan_frames[0], moved)
+            for frame in canvas.pan_frames:
+                left, top, right, bottom = canvas.pan_rect(frame)
+                self.assertGreaterEqual(left, 0)
+                self.assertGreaterEqual(top, 0)
+                self.assertLessEqual(right, canvas.photo.width)
+                self.assertLessEqual(bottom, canvas.photo.height)
+                self.assertAlmostEqual((right - left) / (bottom - top), 9 / 16)
+            before = list(canvas.pan_frames)
+            dialog.zoom.setValue(200)
+            app.processEvents()
+            self.assertEqual(canvas.pan_frames, before)
+            dialog.pan_start.setValue(10)
+            self.assertAlmostEqual(canvas.pan_frames[0].x, .1)
+            self.assertAlmostEqual(canvas.pan_frames[0].y, moved.y)
+            self.assertAlmostEqual(canvas.pan_frames[0].height, moved.height)
+            self.assertEqual(dialog.motion().photo.size, (90, 160))
+            dialog.zoom.setValue(100)
+            dialog.pan_target.setCurrentIndex(0)
+            left, top, right, bottom = canvas.pan_rect(canvas.pan_frames[0])
+            drag((round((left + right) / 2), round((top + bottom) / 2)), (1000, 1000))
+            left, top, right, bottom = canvas.pan_rect(canvas.pan_frames[0])
+            self.assertAlmostEqual(right, canvas.photo.width)
+            self.assertAlmostEqual(bottom, canvas.photo.height)
+            dialog.reject()
+
+    def test_pan_each_corner_resizes_with_opposite_corner_fixed(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.png"
+            Image.new("RGBA", (320, 160), "red").save(path)
+            dialog = MotionDialog(None)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.open_photo()
+            dialog.effect.setCurrentText(PAN_EFFECT)
+            dialog.show()
+            app.processEvents()
+            for point, destination, fixed in (((1, 1), (23, 41), (90, 160)),
+                                               ((89, 1), (67, 41), (0, 160)),
+                                               ((1, 159), (23, 119), (90, 0)),
+                                               ((89, 159), (67, 119), (0, 0))):
+                with self.subTest(point=point):
+                    dialog.canvas.load(dialog.photo)
+                    QTest.mousePress(dialog.canvas, Qt.MouseButton.LeftButton, pos=QPoint(*point))
+                    event = QMouseEvent(QEvent.Type.MouseMove, QPointF(*destination), QPointF(*destination),
+                                        Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton,
+                                        Qt.KeyboardModifier.NoModifier)
+                    QApplication.sendEvent(dialog.canvas, event)
+                    QTest.mouseRelease(dialog.canvas, Qt.MouseButton.LeftButton, pos=QPoint(*destination))
+                    frame = dialog.canvas.pan_frames[0]
+                    left, top, right, bottom = dialog.canvas.pan_rect(frame)
+                    self.assertLess(frame.height, 1)
+                    self.assertAlmostEqual(right if fixed[0] else left, fixed[0])
+                    self.assertAlmostEqual(bottom if fixed[1] else top, fixed[1])
+                    self.assertAlmostEqual((right - left) / (bottom - top), 9 / 16)
+            dialog.reject()
+
+    def test_pan_dialog_selects_frames_visually_without_editing_mask(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.png"
+            Image.new("RGBA", (320, 160), "red").save(path)
+            dialog = MotionDialog(None)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.open_photo()
+            dialog.fill_mask(255)
+            before = dialog.canvas.mask.tobytes()
+            dialog.effect.setCurrentText(PAN_EFFECT)
+            dialog.show()
+            app.processEvents()
+            QTest.mouseClick(dialog.canvas, Qt.MouseButton.LeftButton, pos=QPoint(100, 80))
+            self.assertEqual(dialog.pan_start.value(), 24)
+            dialog.pan_target.setCurrentIndex(1)
+            QTest.mouseClick(dialog.canvas, Qt.MouseButton.LeftButton, pos=QPoint(200, 80))
+            self.assertEqual(dialog.pan_end.value(), 67)
+            self.assertEqual(dialog.canvas.mask.tobytes(), before)
+            self.assertFalse(dialog.strength.isEnabled())
+            self.assertEqual(dialog.pan_duration.value(), 48)
+            self.assertIn(f"{PAN_FPS} 帧", dialog.pan_duration.toolTip())
+            dialog.pan_duration.setValue(PAN_MAX_FRAMES + 1)
+            self.assertEqual(dialog.pan_duration.value(), PAN_MAX_FRAMES)
+            dialog.pan_duration.setValue(2 * PAN_FPS)
+            dialog.preview()
+            self.assertTrue(dialog.timer.isActive())
+            self.assertEqual(dialog.animation.frame_count, 2 * PAN_FPS)
+            intervals = [dialog.timer.interval()]
+            for _ in range(2):
+                dialog.tick()
+                intervals.append(dialog.timer.interval())
+            self.assertEqual(intervals, [round(1000 * (i + 1) / PAN_FPS) -
+                                         round(1000 * i / PAN_FPS) for i in range(3)])
+            self.assertEqual(dialog.canvas.pixmap().size().toTuple(), (90, 160))
+            self.assertTrue(dialog.animation.round_trip)
+            dialog.pan_mode.setCurrentText("单向")
+            self.assertFalse(dialog.timer.isActive())
+            self.assertEqual(dialog.pan_duration_label.text(), "单向时长")
+            self.assertIn("循环播放", dialog.status.text())
+            dialog.preview()
+            self.assertFalse(dialog.animation.round_trip)
+            dialog.stop_preview()
+            dialog.effect.setCurrentIndex(0)
+            self.assertTrue(dialog.strength.isEnabled())
+            self.assertEqual(dialog.canvas.mask.tobytes(), before)
+            dialog.reject()
+
+    def test_pan_uses_original_resolution_and_checks_source_changes(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "large.png"
+            Image.new("RGB", (1920, 1080), "red").save(path)
+            dialog = MotionDialog(None)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.open_photo()
+            self.assertEqual(dialog.photo.size, (1280, 720))
+            dialog.effect.setCurrentText(PAN_EFFECT)
+            self.assertEqual(dialog.motion().photo.size, (608, 1080))
+            dialog.animated_source = Mock()
+            with self.assertRaisesRegex(ValueError, "静态"):
+                dialog.motion()
+            dialog.animated_source = None
+            Image.new("RGB", (100, 50), "blue").save(path)
+            with self.assertRaisesRegex(ValueError, "尺寸已更改"):
+                dialog.motion()
+            dialog.reject()
+
     def test_webp_exports_prefer_gpu_for_static_and_animated_sources(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         app = QApplication.instance() or QApplication([])
@@ -45,11 +507,26 @@ class MotionTests(unittest.TestCase):
                     self.assertEqual(motion.call_args.kwargs["device"], "cuda:0")
                     jobs[0]()
                     if animated:
-                        export_animated.assert_called_once_with(motion.return_value, source, "output.webp")
+                        export_animated.assert_called_once_with(motion.return_value, source, "output.webp",
+                                                                progress=dialog.job.progress.emit)
                         export_static.assert_not_called()
                     else:
-                        export_static.assert_called_once_with(motion.return_value, "output.webp")
+                        export_static.assert_called_once_with(motion.return_value, "output.webp",
+                                                              progress=dialog.job.progress.emit)
                         export_animated.assert_not_called()
+                    self.assertFalse(dialog.export_progress.isHidden())
+                    report = dialog.job.progress.connect.call_args.args[0]
+                    report(35)
+                    self.assertEqual(dialog.export_progress.value(), 35)
+                    report(-1)
+                    self.assertEqual(dialog.export_progress.maximum(), 0)
+                    with patch.object(QMessageBox, "warning") as warning:
+                        dialog.job.error.connect.call_args.args[0]("export failed")
+                        self.assertIn("export failed", warning.call_args.args[2])
+                    dialog.job.finished.connect.call_args_list[0].args[0]()
+                    self.assertTrue(dialog.export_progress.isHidden())
+                    dialog.job.finished.connect.call_args_list[1].args[0]()
+                    self.assertTrue(dialog.isEnabled())
                     dialog.job.result.connect.call_args.args[0]("output.webp")
                     self.assertIn("<a href=", dialog.status.text())
                     self.assertIn("output.webp", dialog.status.text())
@@ -109,6 +586,7 @@ class MotionTests(unittest.TestCase):
             stream = probe["streams"][0]
             self.assertEqual((stream["width"], stream["height"]), (82, 64))
             self.assertEqual(stream["codec_name"], "h264")
+            self.assertEqual(stream["r_frame_rate"], f"{FPS}/1")
             self.assertAlmostEqual(float(probe["format"]["duration"]), 4, places=2)
             raw = subprocess.check_output(
                 [tool("ffmpeg"), "-v", "error", "-i", str(path), "-frames:v", "1",
@@ -128,7 +606,19 @@ class MotionTests(unittest.TestCase):
             mask = Image.new("L", first.size)
             ImageDraw.Draw(mask).rectangle((30, 30, 50, 50), fill=255)
             motion = Motion(first, mask, "细雨朦朦", 70)
-            export_mp4(motion, output, source=AnimatedSource(source_path, first.size))
+            updates = []
+            save = Image.Image.save
+            barrier = threading.Barrier(2)
+            def save_frame(image, path, *args, **kwargs):
+                if Path(path).name in ("frame0.png", "frame1.png"):
+                    barrier.wait(timeout=5)
+                return save(image, path, *args, **kwargs)
+            with patch("image_motion.os.cpu_count", return_value=4), \
+                 patch.object(Image.Image, "save", autospec=True, side_effect=save_frame):
+                export_mp4(motion, output, source=AnimatedSource(source_path, first.size), progress=updates.append)
+            self.assertEqual((updates[0], updates[-1]), (0, 100))
+            self.assertEqual(updates[-2], -1)
+            self.assertEqual(updates[:-2], sorted(updates[:-2]))
             info = json.loads(subprocess.check_output(
                 [tool("ffprobe"), "-v", "error", "-show_format", "-of", "json", str(output)]))
             self.assertAlmostEqual(float(info["format"]["duration"]), 0.480, delta=0.005)
@@ -137,6 +627,16 @@ class MotionTests(unittest.TestCase):
                     [tool("ffmpeg"), "-v", "error", "-ss", str(time), "-i", str(output),
                      "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
                 self.assertGreater(np.frombuffer(raw, np.uint8).reshape(80, 80, 3)[5, 5, channel], 230)
+            original = output.read_bytes()
+            def fail_save(image, path, *args, **kwargs):
+                if Path(path).name == "frame1.png":
+                    raise OSError("frame write failed")
+                return save(image, path, *args, **kwargs)
+            with patch("image_motion.os.cpu_count", return_value=4), \
+                 patch.object(Image.Image, "save", autospec=True, side_effect=fail_save):
+                with self.assertRaisesRegex(OSError, "frame write failed"):
+                    export_mp4(motion, output, source=AnimatedSource(source_path, first.size))
+            self.assertEqual(output.read_bytes(), original)
 
     def test_large_stars_have_cross_rays_and_twinkle_within_selection(self):
         photo = Image.new("RGBA", (100, 100), (0, 0, 0, 128))
@@ -233,7 +733,11 @@ class MotionTests(unittest.TestCase):
             motion.large_stars = []
             source = AnimatedSource(source_path, first.size)
 
-            export_animated_webp(motion, source, output_path)
+            updates = []
+            export_animated_webp(motion, source, output_path, progress=updates.append)
+            self.assertEqual((updates[0], updates[-1]), (0, 100))
+            self.assertEqual(updates[-2], -1)
+            self.assertEqual(updates[:-2], sorted(updates[:-2]))
 
             with Image.open(output_path) as output:
                 self.assertTrue(output.is_animated)
@@ -306,6 +810,101 @@ class MotionTests(unittest.TestCase):
             self.assertTrue(dialog.canvas.editing)
             dialog.reject()
         self.assertIsNotNone(app)
+
+    def test_mp4_motion_preview_and_exports_preserve_variable_timing(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        ffmpeg = tool("ffmpeg")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, color in (("red", "red"), ("green", "green"), ("blue", "blue")):
+                Image.new("RGB", (80, 80), color).save(root / f"{name}.png")
+            (root / "frames.txt").write_text(
+                "file 'red.png'\noption framerate 1000\nduration 0.120\n"
+                "file 'green.png'\noption framerate 1000\nduration 0.280\n"
+                "file 'blue.png'\noption framerate 1000\nduration 0.079\n"
+                "file 'blue.png'\noption framerate 1000\n", encoding="ascii")
+            video = root / "输入视频.mp4"
+            subprocess.run(
+                [ffmpeg, "-v", "error", "-f", "concat", "-safe", "0", "-i", "frames.txt",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=0.48", "-map", "0:v:0",
+                 "-map", "1:a:0", "-t", "0.480", "-fps_mode", "vfr", "-enc_time_base", "1:1000",
+                 "-video_track_timescale", "1000", "-bf", "0", "-c:v", "libx264",
+                 "-pix_fmt", "yuv420p", "-c:a", "aac", str(video)], cwd=root, check=True)
+            source = VideoSource(video)
+            self.assertEqual(source.duration, 480)
+            mask = Image.new("L", source.photo.size)
+            ImageDraw.Draw(mask).rectangle((25, 25, 55, 55), fill=255)
+            motion = Motion(source.photo, mask, "细雨朦朦", 70)
+            frames = list(source.frames(motion))
+            self.assertEqual([delay for _, delay in frames], [120, 280, 79, 1])
+            self.assertGreater(frames[0][0].getpixel((0, 0))[0], 200)
+            self.assertGreater(frames[1][0].getpixel((0, 0))[1], 100)
+            self.assertGreater(frames[2][0].getpixel((0, 0))[2], 200)
+            started = []
+            popen = subprocess.Popen
+            def start_process(*args, **kwargs):
+                process = popen(*args, **kwargs)
+                started.append(process)
+                return process
+            with patch("image_motion.subprocess.Popen", side_effect=start_process):
+                preview_frames = source.frames(motion)
+                next(preview_frames)
+                preview_frames.close()
+            self.assertEqual(len(started), 2)
+            self.assertTrue(all(process.poll() is not None for process in started))
+
+            dialog = MotionDialog(None)
+            dialog.prefer_gpu.setChecked(False)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(video), "")):
+                dialog.open_photo()
+            self.assertIsInstance(dialog.animated_source, VideoSource)
+            dialog.fill_mask(255)
+            dialog.preview()
+            self.assertTrue(dialog.timer.isActive())
+            self.assertFalse(dialog.canvas.editing)
+            dialog.stop_preview()
+            dialog.reject()
+            self.assertIsNotNone(app)
+
+            webp, mp4 = root / "output.webp", root / "output.mp4"
+            export_animated_webp(motion, source, webp)
+            with Image.open(webp) as result:
+                total = 0
+                for index in range(result.n_frames):
+                    result.seek(index)
+                    result.load()
+                    total += result.info["duration"]
+                self.assertEqual(total, 480)
+            export_mp4(motion, mp4, source=source)
+            info = json.loads(subprocess.check_output(
+                [tool("ffprobe"), "-v", "error", "-show_streams", "-show_format", "-of", "json", str(mp4)]))
+            self.assertEqual([stream["codec_type"] for stream in info["streams"]], ["video"])
+            self.assertAlmostEqual(float(info["format"]["duration"]), .480, delta=.005)
+            timing = json.loads(subprocess.check_output(
+                [tool("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_frames",
+                 "-show_entries", "frame=best_effort_timestamp_time", "-of", "json", str(mp4)]))
+            times = [float(frame["best_effort_timestamp_time"]) for frame in timing["frames"]]
+            raw = subprocess.check_output(
+                [ffmpeg, "-v", "error", "-i", str(mp4), "-fps_mode", "passthrough",
+                 "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            pixels = np.frombuffer(raw, np.uint8).reshape(-1, 80, 80, 3)
+            self.assertEqual(len(pixels), len(times))
+            for time, channel in ((.05, 0), (.2, 1), (.45, 2)):
+                index = max(i for i, start in enumerate(times) if start <= time)
+                self.assertGreater(pixels[index, 0, 0, channel], 100)
+            with video.open("ab") as changed:
+                changed.write(b"changed")
+            with self.assertRaisesRegex(ValueError, "已更改"):
+                next(source.frames(motion))
+
+    def test_mp4_motion_rejects_files_without_video(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "audio-only.mp4"
+            subprocess.run([tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                            "-t", "0.1", "-c:a", "aac", str(path)], check=True)
+            with self.assertRaisesRegex(ValueError, "不包含视频"):
+                VideoSource(path)
 
     def test_starlight_is_brighter_and_twinkles_without_darkening(self):
         photo = Image.new("RGBA", (100, 100), (30, 60, 240, 128))

@@ -9,7 +9,7 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout,
                                QLabel, QMessageBox, QPushButton, QVBoxLayout)
 
-from appearance import StatusLabel, app_icon, icon
+from appearance import StatusLabel, app_icon, icon, open_file_dialog
 from mtv import duration, tool
 
 
@@ -89,7 +89,7 @@ class AudioEditor(QDialog):
             self.error(message or str(code))
 
     def open_audio(self):
-        name, _ = QFileDialog.getOpenFileName(self, "打开音频", "", "MP3 音频 (*.mp3)")
+        name, _ = open_file_dialog(self, "打开音频", "", "MP3 音频 (*.mp3)")
         if not name:
             return
         try:

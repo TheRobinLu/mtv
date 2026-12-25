@@ -1,15 +1,89 @@
 import unittest
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 
-from mtv import ctc_spans, display_text, duration, load_csv, lyrics, opening_text, render, save_csv, subtitle_file, tool, validate
+from mtv import ctc_spans, display_text, duration, lyrics, opening_text, render, subtitle_file, tool, validate
 
 
 class TimelineTests(unittest.TestCase):
+    def test_video_clips_are_rendered_concurrently_and_merged_in_order(self):
+        barrier = threading.Barrier(2)
+        lists = []
+        def run(command, *, cwd, check):
+            name = command[-1]
+            if name.startswith("clip"):
+                barrier.wait(timeout=5)
+            elif name == "movie.mp4":
+                lists.append((Path(cwd) / "clips.txt").read_text())
+                (Path(cwd) / name).write_bytes(b"video")
+        with tempfile.TemporaryDirectory() as temp, \
+             patch("mtv.duration", return_value=2), patch("mtv.tool", return_value="ffmpeg"), \
+             patch("mtv.os.cpu_count", return_value=4), patch("mtv.subprocess.run", side_effect=run):
+            output = Path(temp) / "output.mp4"
+            render("audio.wav", ["first.png", "second.png"], [(0, 1, "lyric")], output)
+            self.assertEqual(output.read_bytes(), b"video")
+            self.assertEqual(lists, ["file 'clip0.mp4'\nfile 'clip1.mp4'"])
+
+    def test_video_encoder_error_is_reported_without_completion(self):
+        from PIL import Image
+        ffmpeg = tool("ffmpeg")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio, image, output = root / "audio.wav", root / "broken.png", root / "out.mp4"
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                            "-t", "1", str(audio)], check=True)
+            image.write_bytes(b"not an image")
+            valid = root / "valid.png"
+            Image.new("RGB", (64, 64), "red").save(valid)
+            output.write_bytes(b"existing")
+            updates = []
+            with patch("mtv.os.cpu_count", return_value=4), \
+                 patch.dict("mtv.ASPECT_RATIOS", {"竖屏 9:16": (90, 160)}):
+                with self.assertRaisesRegex(ValueError, "视频编码失败"):
+                    render(audio, [image, valid], [(0.8, 1, "歌词")], output, progress=updates.append)
+            self.assertEqual(updates[0], 0)
+            self.assertNotIn(100, updates)
+            self.assertEqual(output.read_bytes(), b"existing")
+
+    def test_static_image_stays_fixed_for_entire_render(self):
+        from PIL import Image
+
+        ffmpeg = tool("ffmpeg")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            audio, image, video = root / "audio.wav", root / "image.png", root / "out.mp4"
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                            "-t", "2", str(audio)], check=True)
+            pixels = np.zeros((160, 160, 3), np.uint8)
+            pixels[:, :, 0] = np.arange(160)
+            pixels[:, :, 1] = np.arange(160)[:, None]
+            Image.fromarray(pixels).save(image)
+            updates = []
+            with patch.dict("mtv.ASPECT_RATIOS", {"竖屏 9:16": (90, 160)}):
+                render(audio, [image], [(1.8, 2, "歌词")], video, progress=updates.append)
+            self.assertEqual((updates[0], updates[-1]), (0, 100))
+            self.assertEqual(updates, sorted(updates))
+            self.assertTrue(any(0 < value < 100 for value in updates))
+            raw = subprocess.check_output(
+                [ffmpeg, "-v", "error", "-i", str(video), "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            frames = np.frombuffer(raw, np.uint8).reshape(-1, 160, 90, 3)
+            self.assertEqual(len(frames), 50)
+            self.assertGreater(int(frames[0, 20, 70, 0]), int(frames[0, 20, 20, 0]) + 30)
+            self.assertLess(np.abs(frames[0].astype(int) - frames[35].astype(int)).mean(), 1)
+            previous = video.read_bytes()
+            updates = []
+            with patch.dict("mtv.ASPECT_RATIOS", {"竖屏 9:16": (90, 160)}), \
+                 patch("mtv.os.replace", side_effect=OSError("cannot replace")):
+                with self.assertRaisesRegex(OSError, "cannot replace"):
+                    render(audio, [image], [(1.8, 2, "歌词")], video, progress=updates.append)
+            self.assertNotIn(100, updates)
+            self.assertEqual(video.read_bytes(), previous)
+
     def test_cool_tone_changes_rendered_colors(self):
         ffmpeg = tool("ffmpeg")
         with tempfile.TemporaryDirectory() as temp:
@@ -22,7 +96,7 @@ class TimelineTests(unittest.TestCase):
             colors = []
             for tone in ("原色", "冷色"):
                 video = root / f"{tone}.mp4"
-                render(audio, [image], [(0.8, 1, "歌词")], video, motion="静止", tone=tone)
+                render(audio, [image], [(0.8, 1, "歌词")], video, tone=tone)
                 raw = subprocess.check_output(
                     [ffmpeg, "-v", "error", "-i", str(video), "-frames:v", "1",
                      "-vf", "crop=2:2:10:10", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
@@ -40,8 +114,7 @@ class TimelineTests(unittest.TestCase):
                             "-t", "1", str(audio)], check=True)
             subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=black:s=64x64",
                             "-frames:v", "1", str(image)], check=True)
-            render(audio, [image], [(0.8, 1, "歌词")], video,
-                   motion="静止", aspect="横屏 16:9")
+            render(audio, [image], [(0.8, 1, "歌词")], video, aspect="横屏 16:9")
             dimensions = subprocess.check_output(
                 [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
                  "stream=width,height", "-of", "csv=s=x:p=0", str(video)], text=True).strip()
@@ -69,7 +142,7 @@ class TimelineTests(unittest.TestCase):
             for effect in ("无动画", "淡入淡出"):
                 with self.subTest(effect=effect), patch.dict("mtv.ASPECT_RATIOS", {"竖屏 9:16": (270, 480)}):
                     video = root / f"{effect}.mp4"
-                    render(audio, [image], [(18.5, 19, "歌词")], video, motion="静止",
+                    render(audio, [image], [(18.5, 19, "歌词")], video,
                            title="Title", author="Author", text_effect=effect)
                     for seconds, visible in ((11, True), (17, True), (18.2, False)):
                         raw = subprocess.check_output(
@@ -97,8 +170,7 @@ class TimelineTests(unittest.TestCase):
             for transition in ("交叉淡化", "向左擦除", "向下擦除"):
                 with self.subTest(transition=transition):
                     video = root / "output.mp4"
-                    render(audio, images, [(0, 1, "歌词")], video,
-                           motion="静止", transition=transition)
+                    render(audio, images, [(0, 1, "歌词")], video, transition=transition)
                     def pixel(x, y=100):
                         raw = ff("-ss", "4.1", "-i", str(video), "-frames:v", "1",
                                  "-vf", f"crop=2:2:{x}:{y}", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
@@ -115,21 +187,6 @@ class TimelineTests(unittest.TestCase):
                         top, bottom = pixel(100, 100), pixel(100, 1800)
                         self.assertGreater(top[2], 200)
                         self.assertGreater(bottom[0], 200)
-
-    def test_timeline_csv_round_trip_and_legacy_format(self):
-        with tempfile.TemporaryDirectory() as temp:
-            folder = Path(temp)
-            path = folder / "timeline.csv"
-            image = folder / "images" / "图,一.png"
-            first = folder / "images" / "first.png"
-            rows = [(0.5, 1.2, "第一行"), (2, 3, "第二行")]
-            save_csv(path, rows, [image, None], first)
-            self.assertEqual(load_csv(path), rows)
-            self.assertEqual(load_csv(path, with_images=True), (rows, [image, None], first))
-            self.assertIn("image", path.read_text(encoding="utf-8-sig").splitlines()[0])
-            save_csv(path, rows)
-            self.assertEqual(load_csv(path, with_images=True), (rows, [None, None], None))
-            self.assertNotIn("image", path.read_text(encoding="utf-8-sig").splitlines()[0])
 
     def test_image_changes_follow_lyric_start_times(self):
         ffmpeg = tool("ffmpeg")
@@ -149,7 +206,7 @@ class TimelineTests(unittest.TestCase):
             for transition in ("直接切换", "交叉淡化"):
                 with self.subTest(transition=transition):
                     video = root / "output.mp4"
-                    render(audio, images, rows, video, motion="静止", transition=transition,
+                    render(audio, images, rows, video, transition=transition,
                            image_changes=changes)
                     raw = ff("-i", str(video), "-vf", "crop=2:2:10:10", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
                     rgb = np.frombuffer(raw, np.uint8).reshape(-1, 4, 3)[:, 0]
@@ -231,7 +288,10 @@ class TimelineTests(unittest.TestCase):
                "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-r", "5", "-c:v", "libwebp_anim", str(anim))
             ff("-f", "lavfi", "-i", "color=white:s=64x64", "-frames:v", "1", str(still))
             ff("-f", "lavfi", "-i", "anullsrc", "-t", "2.4", str(audio))
-            render(audio, [anim, still], [(2, 2.4, "字幕")], video)
+            updates = []
+            render(audio, [anim, still], [(2, 2.4, "字幕")], video, progress=updates.append)
+            self.assertEqual((updates[0], updates[-1]), (0, 100))
+            self.assertEqual(updates, sorted(updates))
             raw = ff("-i", str(video), "-vf", "crop=2:2:10:10", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
             rgb = np.frombuffer(raw, np.uint8).reshape(-1, 4, 3)[:, 0]
             self.assertEqual(len(rgb), 60)
@@ -253,7 +313,7 @@ class TimelineTests(unittest.TestCase):
                 duration=[200, 300], loop=0)
             subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc",
                             "-t", "1.2", str(audio)], check=True)
-            render(audio, [anim], [(1, 1.2, "字幕")], video, motion="静止")
+            render(audio, [anim], [(1, 1.2, "字幕")], video)
             raw = subprocess.check_output(
                 [ffmpeg, "-v", "error", "-i", str(video), "-vf", "crop=2:2:10:10",
                  "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
@@ -262,6 +322,51 @@ class TimelineTests(unittest.TestCase):
             self.assertGreater(rgb[2, 0], 200)
             self.assertGreater(rgb[8, 2], 100)
             self.assertGreater(rgb[17, 0], 100)
+
+    def test_mp4_asset_loops_and_does_not_mix_its_audio(self):
+        ffmpeg = tool("ffmpeg")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            asset, audio, video = root / "asset.mp4", root / "audio.wav", root / "output.mp4"
+            subprocess.run(
+                [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=red:s=64x64:r=5:d=0.4",
+                 "-f", "lavfi", "-i", "color=blue:s=64x64:r=5:d=0.2",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=0.6",
+                 "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                 "-map", "[v]", "-map", "2:a", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                 "-bf", "0", "-c:a", "aac", str(asset)], check=True)
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "anullsrc",
+                            "-t", "1.2", str(audio)], check=True)
+            updates = []
+            with patch.dict("mtv.ASPECT_RATIOS", {"竖屏 9:16": (90, 160)}):
+                render(audio, [asset], [(1, 1.2, "字幕")], video, progress=updates.append)
+            self.assertEqual((updates[0], updates[-1]), (0, 100))
+            self.assertEqual(updates, sorted(updates))
+            raw = subprocess.check_output(
+                [ffmpeg, "-v", "error", "-i", str(video), "-vf", "crop=2:2:10:10",
+                 "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            pixels = np.frombuffer(raw, np.uint8).reshape(-1, 4, 3)[:, 0]
+            self.assertEqual(len(pixels), 30)
+            for frame in (2, 8, 17, 23):
+                self.assertGreater(pixels[frame, 0], 200)
+            for frame in (12, 27):
+                self.assertGreater(pixels[frame, 2], 200)
+            sound = subprocess.check_output(
+                [ffmpeg, "-v", "error", "-i", str(video), "-map", "0:a:0", "-f", "s16le", "-"])
+            self.assertLessEqual(np.abs(np.frombuffer(sound, np.int16).astype(int)).max(), 1)
+            still = root / "still.png"
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=green:s=64x64",
+                            "-frames:v", "1", str(still)], check=True)
+            with patch.dict("mtv.ASPECT_RATIOS", {"竖屏 9:16": (90, 160)}):
+                render(audio, [asset, still], [(1, 1.2, "字幕")], video,
+                       image_changes=[(.6, still)], transition="交叉淡化")
+            raw = subprocess.check_output(
+                [ffmpeg, "-v", "error", "-i", str(video), "-vf", "crop=2:2:10:10",
+                 "-pix_fmt", "rgb24", "-f", "rawvideo", "-"])
+            pixels = np.frombuffer(raw, np.uint8).reshape(-1, 4, 3)[:, 0]
+            self.assertEqual(len(pixels), 30)
+            self.assertGreater(pixels[3, 0], 200)
+            self.assertGreater(pixels[-1, 1], 100)
 
     def test_blended_render_preserves_length_and_fades_only_the_title(self):
         ffmpeg = tool("ffmpeg")
@@ -276,7 +381,7 @@ class TimelineTests(unittest.TestCase):
                 image = root / (color + ".png")
                 ff("-f", "lavfi", "-i", "color=" + color, "-frames:v", "1", str(image))
                 images.append(image)
-            render(audio, images, [(2.5, 3, "歌词")], video, title="相逢", motion="静止",
+            render(audio, images, [(2.5, 3, "歌词")], video, title="相逢",
                    transition="交叉淡化", tone="黑白", text_effect="淡入淡出")
             def frame(seconds):
                 raw = ff("-ss", str(seconds), "-i", str(video), "-frames:v", "1",

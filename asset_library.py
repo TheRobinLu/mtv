@@ -6,21 +6,24 @@ from PySide6.QtCore import Qt, QTimer, QUrl
 from PySide6.QtGui import QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
-from PySide6.QtWidgets import (QComboBox, QDialog, QFileDialog, QHBoxLayout, QLabel,
+from PySide6.QtWidgets import (QComboBox, QDialog, QHBoxLayout, QLabel,
                                QListWidget, QListWidgetItem, QMessageBox, QPushButton,
                                QSplitter, QStackedWidget, QTextEdit, QVBoxLayout, QWidget)
 
-from appearance import app_icon
+from appearance import app_icon, open_file_dialog
 
 
 ASSET_TYPES = {
     "图片": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
+    "视频": {".mp4"},
     "音频": {".mp3", ".wav"},
     "歌词": {".txt"},
 }
-ASSET_FILTER = "项目素材 (*.jpg *.jpeg *.png *.webp *.gif *.mp3 *.wav *.txt)"
+VISUAL_TYPES = {"图片", "视频"}
+ASSET_FILTER = "项目素材 (*.jpg *.jpeg *.png *.webp *.gif *.mp4 *.mp3 *.wav *.txt)"
 TYPE_FILTERS = {
-    "图片": "图片 (*.jpg *.jpeg *.png *.webp *.gif)",
+    "图片": "图片和视频 (*.jpg *.jpeg *.png *.webp *.gif *.mp4)",
+    "视频": "图片和视频 (*.jpg *.jpeg *.png *.webp *.gif *.mp4)",
     "音频": "音频 (*.mp3 *.wav)",
     "歌词": "歌词 (*.txt)",
 }
@@ -163,7 +166,8 @@ class AssetLibrary(QDialog):
         entries = ([("音频", self.project.audio)] if self.project.audio else [])
         if self.project.text:
             entries.append(("歌词", self.project.text))
-        entries.extend(("图片", image) for image in self.project.images)
+        entries.extend(("视频" if image.suffix.lower() == ".mp4" else "图片", image)
+                       for image in self.project.images)
         for kind, path in entries:
             if selected_type != "全部" and kind != selected_type:
                 continue
@@ -175,7 +179,7 @@ class AssetLibrary(QDialog):
         self.detail.setText("选择素材进行预览")
 
     def add_files(self):
-        paths, _ = QFileDialog.getOpenFileNames(self, "添加素材", "", ASSET_FILTER)
+        paths, _ = open_file_dialog(self, "添加素材", "", ASSET_FILTER, multiple=True)
         if not paths:
             return
         audio, text, images = self.project.audio, self.project.text, list(self.project.images)
@@ -217,27 +221,28 @@ class AssetLibrary(QDialog):
             return
         kind, old_name = selected[0].data(Qt.ItemDataRole.UserRole)
         old = Path(old_name)
-        name, _ = QFileDialog.getOpenFileName(self, "替换素材", str(old.parent), TYPE_FILTERS[kind])
+        name, _ = open_file_dialog(self, "替换素材", str(old.parent), TYPE_FILTERS[kind])
         if not name:
             return
         new = Path(name).resolve()
-        if not new.is_file() or asset_type(new) != kind:
+        new_kind = asset_type(new)
+        if not new.is_file() or not (new_kind == kind or kind in VISUAL_TYPES and new_kind in VISUAL_TYPES):
             QMessageBox.warning(self, "无法替换素材", "文件不存在或素材类型不匹配。")
             return
         if asset_key(new) == asset_key(old):
             return
-        if kind == "图片" and any(asset_key(new) == asset_key(image) for image in self.project.images):
-            QMessageBox.warning(self, "无法替换素材", "该图片已在项目中。")
+        if kind in VISUAL_TYPES and any(asset_key(new) == asset_key(image) for image in self.project.images):
+            QMessageBox.warning(self, "无法替换素材", "该素材已在项目中。")
             return
         if QMessageBox.question(self, "替换素材",
-                                "替换项目中的素材引用？图片时间轴引用将同步更新；歌词时间轴保留，请检查是否仍然匹配。原文件不会被修改。",
+                                "替换项目中的素材引用？图片/视频时间轴引用将同步更新；歌词时间轴保留，请检查是否仍然匹配。原文件不会被修改。",
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
             return
         audio = new if kind == "音频" else self.project.audio
         text = new if kind == "歌词" else self.project.text
         images = [new if image == old else image for image in self.project.images]
-        self.project.apply_assets(audio, text, images, {old: new} if kind == "图片" else None)
+        self.project.apply_assets(audio, text, images, {old: new} if kind in VISUAL_TYPES else None)
         self.refresh_list()
         self.status.setText("素材已替换，请保存项目；原文件未修改。")
 
@@ -247,7 +252,7 @@ class AssetLibrary(QDialog):
             QMessageBox.information(self, "素材库", "请先选择要移除的素材。")
             return
         if QMessageBox.question(self, "移除素材",
-                                f"从当前项目移除所选的 {len(selected)} 个素材？相关图片时间轴引用将清除；"
+                                f"从当前项目移除所选的 {len(selected)} 个素材？相关图片/视频时间轴引用将清除；"
                                 "歌词时间轴保留，请检查是否仍然匹配；原文件不会被删除。",
                                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                 QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
@@ -256,7 +261,7 @@ class AssetLibrary(QDialog):
                    (item.data(Qt.ItemDataRole.UserRole) for item in selected)}
         audio = None if ("音频", self.project.audio) in removed else self.project.audio
         text = None if ("歌词", self.project.text) in removed else self.project.text
-        images = [image for image in self.project.images if ("图片", image) not in removed]
+        images = [image for image in self.project.images if not any((kind, image) in removed for kind in VISUAL_TYPES)]
         self.project.apply_assets(audio, text, images)
         self.refresh_list()
         self.status.setText(f"已移除 {len(removed)} 个素材，请保存项目；原文件仍保留。")
@@ -290,6 +295,7 @@ class AssetLibrary(QDialog):
                 self.text.setPlainText(path.read_text(encoding="utf-8-sig"))
             else:
                 self.views.setCurrentWidget(self.video)
+                self.audio.setMuted(kind == "视频")
                 self.player.setSource(QUrl.fromLocalFile(str(path)))
                 self.play_button.setEnabled(True)
                 self.player.play()

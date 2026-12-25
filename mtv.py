@@ -1,5 +1,4 @@
 """Local Mandarin lyric alignment and music video rendering."""
-import csv
 import os
 import re
 import shutil
@@ -7,7 +6,9 @@ import subprocess
 import sys
 import tempfile
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 
@@ -122,41 +123,6 @@ def validate(rows, length):
         last = end
 
 
-def save_csv(path, rows, images=None, initial_image=None):
-    if images is not None and len(images) != len(rows):
-        raise ValueError("图片切换数量与歌词行数不一致")
-    base = Path(path).resolve().parent
-    def relative_image(image):
-        image = Path(image).resolve() if image else None
-        return os.path.relpath(image, base) if image and image.drive.lower() == base.drive.lower() else image or ""
-    with open(path, "w", encoding="utf-8-sig", newline="") as f:
-        writer = csv.writer(f)
-        if images is not None and any(images):
-            writer.writerow(["start", "end", "lyric", "image", "initial_image"])
-            for index, (row, image) in enumerate(zip(rows, images)):
-                writer.writerow([*row, relative_image(image), relative_image(initial_image) if index == 0 else ""])
-        else:
-            writer.writerow(["start", "end", "lyric"])
-            writer.writerows(rows)
-
-
-def load_csv(path, *, with_images=False):
-    base = Path(path).resolve().parent
-    with open(path, encoding="utf-8-sig", newline="") as f:
-        records = list(csv.DictReader(f))
-    rows = [(float(r["start"]), float(r["end"]), r["lyric"]) for r in records]
-    if with_images:
-        if any(r.get("image", "") is None or r.get("initial_image", "") is None for r in records):
-            raise ValueError("时间轴图片列格式错误")
-        images = [(base / r["image"]).resolve() if r.get("image", "").strip() else None for r in records]
-        initial = [r.get("initial_image", "") for r in records]
-        if any(value.strip() for value in initial[1:]):
-            raise ValueError("首张图片只能在时间轴第一行指定")
-        first = (base / initial[0]).resolve() if initial and initial[0].strip() else None
-        return rows, images, first
-    return rows
-
-
 def stamp(seconds):
     secs, ms = divmod(round(seconds * 1000), 1000)
     mins, secs = divmod(secs, 60)
@@ -195,7 +161,6 @@ def opening_text(title, subtitle, author):
     return "\n".join(lines)
 
 
-MOTIONS = {"缓慢推近": "1+0.07*on/{n}", "缓慢拉远": "1.07-0.07*on/{n}", "静止": "1"}
 TRANSITIONS = {"直接切换": None, "交叉淡化": "fade", "向左擦除": "wipeleft", "向下擦除": "wipedown"}
 TONES = {"原色": None, "暖色": "colorbalance=rm=.06:bm=-.05",
          "冷色": "colorbalance=rs=-.06:bs=.05:rm=-.06:bm=.05:rh=-.06:bh=.05",
@@ -206,15 +171,15 @@ OPENING_DURATION = 18
 
 
 def render(audio, images, rows, output, *, title="", subtitle="", author="",
-           motion="缓慢推近", transition="直接切换", tone="原色", text_effect="无动画",
-           aspect="竖屏 9:16", image_changes=None):
+           transition="直接切换", tone="原色", text_effect="无动画",
+           aspect="竖屏 9:16", image_changes=None, progress=None):
     import math
 
     audio, output = Path(audio).resolve(), Path(output).resolve()
     length = duration(audio)
     validate(rows, length)
     if not images:
-        raise ValueError("请至少选择一张图片")
+        raise ValueError("请至少选择一个图片或视频素材")
     images = [Path(image).resolve() for image in images]
     ffmpeg = tool("ffmpeg")
     fps = 25
@@ -225,40 +190,77 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
         for start, image in image_changes:
             image = Path(image).resolve()
             if not math.isfinite(start) or not (0 <= start < length and previous_time < start):
-                raise ValueError("图片开始时间必须按顺序排列并位于歌曲内")
+                raise ValueError("素材开始时间必须按顺序排列并位于歌曲内")
             if image not in images:
-                raise ValueError(f"图片不在已选素材中：{image}")
+                raise ValueError(f"文件不在已选素材中：{image}")
             frame = math.ceil(start * fps - 1e-9)
             if frame >= total:
-                raise ValueError("图片开始时间过于接近歌曲结尾")
+                raise ValueError("素材开始时间过于接近歌曲结尾")
             if frame == 0 and len(starts) == 1:
                 pictures[0] = image
             elif frame <= starts[-1]:
-                raise ValueError("图片切换间隔过短，无法在视频帧中区分")
+                raise ValueError("素材切换间隔过短，无法在视频帧中区分")
             else:
                 pictures.append(image)
                 starts.append(frame)
             previous_time = start
     else:
         if total < len(images):
-            raise ValueError("歌曲太短，无法显示所有图片")
+            raise ValueError("歌曲太短，无法显示所有素材")
         pictures = images
         starts = [total * i // len(pictures) for i in range(len(pictures))]
     ends = starts[1:] + [total]
     lengths = [end - start for start, end in zip(starts, ends)]
-    zoom, blend, grade = MOTIONS[motion], TRANSITIONS[transition], TONES[tone]
+    blend, grade = TRANSITIONS[transition], TONES[tone]
     if text_effect not in TEXT_EFFECTS:
         raise ValueError(f"不支持的文字特效：{text_effect}")
     try:
         width, height = ASPECT_RATIOS[aspect]
     except KeyError as exc:
         raise ValueError(f"不支持的画幅：{aspect}") from exc
-    scaled_width, scaled_height = width * 4 // 3, height * 4 // 3
     overlap = min(2 * fps, min(lengths)) if blend and len(pictures) > 1 else 0
+    clip_lengths = [length + (overlap if i < len(lengths) - 1 else 0)
+                    for i, length in enumerate(lengths)]
+    work_total = sum(clip_lengths) + total
+    stage_progress = [0] * (len(pictures) + 1)
+    progress_lock = Lock()
+    last_progress = -1
+    def report(stage, work):
+        nonlocal last_progress
+        if progress:
+            with progress_lock:
+                stage_progress[stage] = max(stage_progress[stage], work)
+                value = max(0, min(99, int(sum(stage_progress) * 100 / work_total)))
+                if value > last_progress:
+                    progress(value)
+                    last_progress = value
+    report(0, 0)
     with tempfile.TemporaryDirectory(dir=output.parent) as temp:
         folder = Path(temp)
-        def run(*args):
-            subprocess.run([ffmpeg, "-nostdin", "-v", "error", *args], cwd=temp, check=True)
+        def run(*args, step=None):
+            command = [ffmpeg, "-nostdin", "-v", "error"]
+            if not progress or step is None:
+                subprocess.run([*command, *args], cwd=temp, check=True)
+                return
+            stage, start, weight, frame_count = step
+            command += ["-nostats", "-progress", "pipe:1", *args]
+            with tempfile.TemporaryFile() as log:
+                with subprocess.Popen(command, cwd=temp, stdout=subprocess.PIPE, stderr=log,
+                                      text=True, encoding="utf-8", errors="replace") as proc:
+                    try:
+                        for line in proc.stdout:
+                            key, sep, value = line.partition("=")
+                            if sep and key == "frame" and value.strip().isdigit():
+                                report(stage, start + weight * min(int(value.strip()), frame_count) / frame_count)
+                        returncode = proc.wait()
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                    if returncode:
+                        log.seek(0)
+                        raise ValueError(f"视频编码失败（退出码 {returncode}）："
+                                         + log.read().decode(errors="replace").strip())
+            report(stage, start + weight)
         cues = [(a, b, clean) for a, b, line in rows if (clean := display_text(line)).strip()]
         filters = [grade] if grade else []
         if cues:
@@ -283,15 +285,14 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
                 ass.write_text("\n".join(lines) + "\n", encoding="utf-8")
             # libass style overrides use SSA alignment (10 = middle center).
             filters.append(f"subtitles={opening_file}:force_style='FontName=KaiTi,FontSize=18,Alignment=10,Outline=1'")
-        clips = []
-        for i, image in enumerate(pictures):
-            n = lengths[i]
-            if i < len(pictures) - 1:
-                n += overlap
-            name = f"clip{i}.mp4"
-            clips.append(name)
+        clips = [f"clip{i}.mp4" for i in range(len(pictures))]
+        workers = min(len(pictures), 4, max(1, (os.cpu_count() or 1) // 2))
+        def make_clip(i, image):
+            n = clip_lengths[i]
+            name = clips[i]
             source = Path(image).resolve()
             animated = False
+            video_source = source.suffix.lower() == ".mp4"
             if source.suffix.lower() == ".webp":
                 codec = subprocess.check_output([tool("ffprobe"), "-v", "error", "-select_streams", "v:0",
                                                  "-show_entries", "stream=codec_name", "-of", "csv=p=0", source],
@@ -306,14 +307,29 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
                 # Cache one timed cycle in a seekable file before repeating it.
                 cycle = folder / f"cycle{i}.mkv"
                 run("-i", str(source), "-vf", f"fps={fps}", "-frames:v", str(n),
-                    "-c:v", "ffv1", str(cycle))
+                    "-c:v", "ffv1", str(cycle), step=(i, 0, n * .25, n))
                 source = cycle
-            vf = (f"scale={scaled_width}:{scaled_height}:force_original_aspect_ratio=increase,"
-                  f"crop={scaled_width}:{scaled_height},"
-                  f"zoompan=z='{zoom.format(n=n)}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2'"
-                  f":d={1 if animated else n}:s={width}x{height}:fps={fps},setsar=1")
-            run(*(["-stream_loop", "-1"] if animated else []), "-i", str(source), "-vf", vf, "-frames:v", str(n),
-                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", name)
+            vf = (f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+                  f"crop={width}:{height},fps={fps},setsar=1")
+            if not animated and not video_source:
+                vf += f",tpad=stop_mode=clone:stop_duration={n / fps}"
+            run(*(["-stream_loop", "-1"] if animated or video_source else []), "-i", str(source),
+                "-map", "0:v:0", "-an", "-vf", vf, "-frames:v", str(n),
+                "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+                *(["-threads", "2"] if workers > 1 else []), name,
+                step=(i, n * .25 if animated else 0, n * (.75 if animated else 1), n))
+        if workers == 1:
+            for i, image in enumerate(pictures):
+                make_clip(i, image)
+        else:
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(make_clip, i, image) for i, image in enumerate(pictures)]
+                try:
+                    for future in as_completed(futures):
+                        future.result()
+                finally:
+                    for future in futures:
+                        future.cancel()
         post = ",".join(filters) or "null"
         if overlap:
             inputs = [arg for name in clips for arg in ("-i", name)]
@@ -331,5 +347,7 @@ def render(audio, images, rows, output, *, title="", subtitle="", author="",
             video = ["-f", "concat", "-safe", "1", "-i", "clips.txt", "-i", str(audio),
                      "-map", "0:v:0", "-map", "1:a:0", "-vf", post]
         run(*video, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-c:a", "aac", "-b:a", "192k",
-            "-shortest", "-movflags", "+faststart", "movie.mp4")
+            "-shortest", "-movflags", "+faststart", "movie.mp4", step=(len(pictures), 0, total, total))
         os.replace(folder / "movie.mp4", output)
+    if progress:
+        progress(100)
