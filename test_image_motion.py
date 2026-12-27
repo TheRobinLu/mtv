@@ -14,6 +14,7 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
+from appearance import ThumbnailFileDialog
 from image_motion import (AnimatedSource, EFFECTS, FRAMES, FPS, PAN_EFFECT, PAN_FPS, PAN_MAX_FRAMES,
                           Motion, MotionDialog, PanFrame, PanMotion, VideoSource,
                           export_animated_webp, export_frames, export_mp4, export_webp, motion_device, mp4_encoder)
@@ -783,6 +784,21 @@ class MotionTests(unittest.TestCase):
                             output.load()
                             duration += output.info["duration"]
                         self.assertEqual(duration, 480)
+
+    def test_open_photo_accepts_thumbnail_file_dialog_selection(self):
+        QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "photo.png"
+            Image.new("RGB", (32, 24), "red").save(path)
+            dialog = MotionDialog(None)
+            def accept(self):
+                self.selectFile(str(path))
+                return QFileDialog.DialogCode.Accepted
+            with patch.object(ThumbnailFileDialog, "exec", accept):
+                dialog.open_photo()
+            self.assertEqual(dialog.source, path.resolve())
+            self.assertEqual(dialog.photo.size, (32, 24))
+            dialog.reject()
 
     def test_open_and_preview_animated_webp(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")

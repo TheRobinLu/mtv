@@ -1,6 +1,7 @@
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -9,12 +10,16 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PIL import Image
-from PySide6.QtCore import QItemSelectionModel, QPoint, QSettings, Qt
+from PySide6.QtCore import QFileInfo, QItemSelectionModel, QPoint, QSettings, Qt
 from PySide6.QtGui import QImage
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMenuBar, QMessageBox, QPushButton
+from PySide6.QtWidgets import (QApplication, QFileDialog, QListView, QMenuBar, QMessageBox,
+                               QPushButton)
 
-from appearance import StatusLabel, open_file_dialog
+import appearance
+from appearance import (StatusLabel, ThumbnailFileDialog, ThumbnailIconProvider, open_file_dialog,
+                        save_file_dialog)
+from mtv import tool
 from asset_library import AssetLibrary
 from audio_editor import AudioEditor
 from image_motion import MotionDialog
@@ -220,6 +225,72 @@ class ProjectTests(unittest.TestCase):
                 with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")) as picker:
                     open_file_dialog(None, "打开", str(root), "All (*)")
                     self.assertEqual(picker.call_args.args[2], str(root))
+
+    def test_visual_file_dialog_shows_thumbnails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            image = root / "红色.png"
+            video = root / "蓝色.mp4"
+            Image.new("RGB", (64, 64), "red").save(image)
+            subprocess.run([tool("ffmpeg"), "-v", "error", "-f", "lavfi",
+                            "-i", "color=blue:s=64x64:d=0.2", "-c:v", "libx264",
+                            "-pix_fmt", "yuv420p", str(video)], check=True)
+            provider = ThumbnailIconProvider()
+            for path, channel in ((image, "red"), (video, "blue")):
+                with self.subTest(path=path.name):
+                    pixmap = provider.icon(QFileInfo(str(path))).pixmap(64, 64)
+                    self.assertFalse(pixmap.isNull())
+                    color = pixmap.toImage().convertToFormat(QImage.Format.Format_RGB888).pixelColor(32, 32)
+                    values = {"red": color.red(), "green": color.green(), "blue": color.blue()}
+                    self.assertGreater(values[channel], 150)
+                    for other in set(values) - {channel}:
+                        self.assertLess(values[other], 80)
+            dialog = ThumbnailFileDialog(None, "选择", str(root), "图片 (*.png *.mp4)", multiple=True)
+            views = [view for view in dialog.findChildren(QListView)
+                     if view.objectName() == "listView"]
+            self.assertEqual(len(views), 1)
+            self.assertEqual(views[0].viewMode(), QListView.ViewMode.IconMode)
+            self.assertIsInstance(dialog.iconProvider(), ThumbnailIconProvider)
+            with patch.object(ThumbnailFileDialog, "exec",
+                              return_value=QFileDialog.DialogCode.Accepted), \
+                 patch.object(ThumbnailFileDialog, "selectedFiles", return_value=[str(image)]):
+                paths, _ = open_file_dialog(None, "选择", str(root), "图片 (*.png)", multiple=True)
+                self.assertEqual(paths, [str(image)])
+            dialog.close()
+
+    def test_visual_open_dialog_uses_last_directory(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            settings = appearance.QSettings("MTVStudio", "LyricStudio")
+            settings.setValue("last_open_directory", str(folder))
+            settings.sync()
+            seen = []
+            def reject(self):
+                seen.append(self.directory().path())
+                return QFileDialog.DialogCode.Rejected
+            with patch.object(ThumbnailFileDialog, "exec", reject):
+                open_file_dialog(None, "打开图片或视频", "", "图片和视频 (*.png *.mp4)")
+            self.assertEqual(len(seen), 1)
+            self.assertEqual(Path(seen[0]), folder)
+
+    def test_visual_save_dialog_shows_thumbnails(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            output = folder / "MV-test.mp4"
+            with patch.object(ThumbnailFileDialog, "exec",
+                              return_value=QFileDialog.DialogCode.Accepted):
+                name, _ = save_file_dialog(None, "导出视频", str(output), "MP4 (*.mp4)")
+            self.assertEqual(Path(name), output)
+            settings = appearance.QSettings("MTVStudio", "LyricStudio")
+            self.assertEqual(settings.value("last_open_directory", "", type=str), str(folder))
+            dialog = ThumbnailFileDialog(None, "导出视频", str(output), "MP4 (*.mp4)", save=True)
+            self.assertEqual(dialog.acceptMode(), QFileDialog.AcceptMode.AcceptSave)
+            self.assertEqual(dialog.fileMode(), QFileDialog.FileMode.AnyFile)
+            views = [view for view in dialog.findChildren(QListView)
+                     if view.objectName() == "listView"]
+            self.assertEqual(views[0].viewMode(), QListView.ViewMode.IconMode)
+            self.assertIsInstance(dialog.iconProvider(), ThumbnailIconProvider)
+            dialog.close()
 
     def test_open_dialog_reports_settings_write_failure(self):
         settings = Mock()
@@ -446,6 +517,29 @@ class ProjectTests(unittest.TestCase):
             with patch.object(QFileDialog, "getSaveFileName", return_value=("", "")) as dialog:
                 w.save_project(True)
                 self.assertEqual(dialog.call_args.args[2], str(folder / "项目.json"))
+            with patch.object(w, "can_replace", return_value=True):
+                w.close()
+
+    def test_timeline_displays_mm_ss_x_and_preserves_seconds(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            audio = folder / "audio.wav"
+            audio.touch()
+            w = Studio()
+            w.audio = audio
+            w.fill([(0.5, 1.4, "一"), (65.27, 66, "二")])
+            self.assertEqual([w.table.item(0, 0).text(), w.table.item(0, 1).text()],
+                             ["00:00.5", "00:01.4"])
+            self.assertEqual([w.table.item(1, 0).text(), w.table.item(1, 1).text()],
+                             ["01:05.3", "01:06.0"])
+            self.assertEqual(w.project_data(folder)["timeline"],
+                             [["0.5", "1.4", "一"], ["65.27", "66", "二"]])
+            with patch("studio.duration", return_value=70):
+                self.assertEqual(w.rows(), [(0.5, 1.4, "一"), (65.27, 66.0, "二")])
+            w.table.item(0, 0).setText("00:00.8")
+            with patch("studio.duration", return_value=70):
+                self.assertAlmostEqual(w.rows()[0][0], 0.8)
+            self.assertEqual(w.project_data(folder)["timeline"][0][0], "0.8")
             with patch.object(w, "can_replace", return_value=True):
                 w.close()
 

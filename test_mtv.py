@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from mtv import (CORNER_COLORS, ctc_spans, display_text, duration, lyrics, opening_text, render, subtitle_file,
-                 timeline_part, tool, validate)
+from mtv import (CORNER_COLORS, ctc_spans, display_text, duration, lyrics, opening_text, parse_timeline_time,
+                 render, subtitle_file, timeline_part, timeline_time, tool, validate)
 
 
 class TimelineTests(unittest.TestCase):
@@ -405,6 +405,18 @@ class TimelineTests(unittest.TestCase):
         self.assertTrue(all(min(component for component in color) >= 160 for color in CORNER_COLORS))
         with patch("mtv.random.choice", return_value=(255, 192, 203)):
             self.assertEqual(corner_color(), "&H00CBC0FF")
+
+    def test_timeline_time_formats_and_parses_mm_ss_x(self):
+        self.assertEqual(timeline_time(0.5), "00:00.5")
+        self.assertEqual(timeline_time(65.27), "01:05.3")
+        self.assertEqual(timeline_time(3599.96), "60:00.0")
+        self.assertAlmostEqual(parse_timeline_time("00:00.5"), 0.5)
+        self.assertAlmostEqual(parse_timeline_time("01:05.3"), 65.3)
+        self.assertAlmostEqual(parse_timeline_time("1:02:03.4"), 3723.4)
+        self.assertAlmostEqual(parse_timeline_time("12.5"), 12.5)
+        for invalid in ("", "00:60.0", "abc", "-1.0"):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                parse_timeline_time(invalid)
 
     def test_timeline_part_uses_selection_position_in_three_equal_parts(self):
         self.assertEqual(timeline_part(0, 2, 9), "1/3")

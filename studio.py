@@ -16,13 +16,16 @@ from asset_library import AssetLibrary
 from audio_editor import AudioEditor
 from image_motion import MotionDialog
 from mtv import (ASPECT_RATIOS, FULL_LABEL, OPENING_DURATION, TEXT_EFFECTS, TONES, TRANSITIONS, align, duration,
-                 render, timeline_part, validate)
+                 parse_timeline_time, render, seconds_text, timeline_part, timeline_time, validate)
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 PROJECT_FILTER = "MTV 项目 (*.json)"
 APP_VERSION = "0.9.0"
 
 APP_CHANGES = """
+0.9.1:
+  - 增加音频剪辑功能
+  - 选择素材/文件以及保存时可显示缩略图
 0.9.0:
   - 默认文件夹设置
 0.8.0:
@@ -150,15 +153,20 @@ class Studio(QWidget):
             bar.addLayout(pair, 1)
             self.effect_boxes[key] = box
         self.table = TimelineTable(0, 4)
-        self.table.setHorizontalHeaderLabels(["开始（秒）", "结束（秒）", "歌词", "图片/视频"])
+        self.table.setHorizontalHeaderLabels(["开始", "结束", "歌词", "图片/视频"])
+        self.table.itemChanged.connect(self._time_cell_changed)
         for i, glyph in enumerate(("clock", "clock", "text", "image")):
             self.table.horizontalHeaderItem(i).setIcon(icon(glyph))
+        for column in (0, 1):
+            self.table.horizontalHeaderItem(column).setToolTip("时间格式 mm:ss.x（也可直接输入秒数）")
         self.table.horizontalHeaderItem(3).setToolTip(
             "选择图片或视频后从该行歌词开始切换；... 表示同上，首个切换前显示首个素材；全部为 ... 时平均切换。")
         self.table.setAlternatingRowColors(True)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
+        self.table.setColumnWidth(0, 90)
+        self.table.setColumnWidth(1, 90)
         self.table.setColumnWidth(3, 180)
         for buttons in [
             [("选音乐", "music", lambda: self.pick("audio", "Audio (*.mp3 *.wav)")),
@@ -228,7 +236,8 @@ class Studio(QWidget):
             "images": [asset(p) for p in self.images],
             "title": self.title.text(), "subtitle": self.subtitle.text(), "author": self.author.text(),
             "effects": {k: b.currentText() for k, b in self.effect_boxes.items()},
-            "timeline": [[self.table.item(i, j).text() for j in range(3)] for i in range(self.table.rowCount())],
+            "timeline": [[self._time_text(i, j) if j < 2 else self.table.item(i, j).text()
+                          for j in range(3)] for i in range(self.table.rowCount())],
         }
         selected = self.image_selections()
         if any(selected):
@@ -415,25 +424,52 @@ class Studio(QWidget):
                                     QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                                     QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
 
+    def _time_cell_changed(self, item):
+        if item.column() in (0, 1) and item.data(Qt.ItemDataRole.UserRole) is not None:
+            self.table.blockSignals(True)
+            try:
+                item.setData(Qt.ItemDataRole.UserRole, None)
+            finally:
+                self.table.blockSignals(False)
+
+    def _time_seconds(self, row, column):
+        item = self.table.item(row, column)
+        stored = item.data(Qt.ItemDataRole.UserRole)
+        return float(stored) if stored is not None else parse_timeline_time(item.text())
+
+    def _time_text(self, row, column):
+        item = self.table.item(row, column)
+        stored = item.data(Qt.ItemDataRole.UserRole)
+        return str(stored) if stored is not None else seconds_text(parse_timeline_time(item.text()))
+
     def fill(self, rows, images=None):
         images = [None] * len(rows) if images is None else images
         if len(images) != len(rows):
             raise ValueError("图片切换数量与歌词行数不一致")
-        self.table.setRowCount(len(rows))
-        for i, row in enumerate(rows):
-            for j, value in enumerate(row):
-                self.table.setItem(i, j, QTableWidgetItem(str(value)))
-            box = QComboBox()
-            box.setToolTip("选择图片或视频从此行开始切换；... 表示同上，全部为 ... 时平均切换。")
-            self.set_image_options(box, images[i])
-            self.table.setCellWidget(i, 3, box)
+        self.table.blockSignals(True)
+        try:
+            self.table.setRowCount(len(rows))
+            for i, row in enumerate(rows):
+                for j, value in enumerate(row):
+                    if j < 2:
+                        item = QTableWidgetItem(timeline_time(float(value)))
+                        item.setData(Qt.ItemDataRole.UserRole, str(value))
+                    else:
+                        item = QTableWidgetItem(str(value))
+                    self.table.setItem(i, j, item)
+                box = QComboBox()
+                box.setToolTip("选择图片或视频从此行开始切换；... 表示同上，全部为 ... 时平均切换。")
+                self.set_image_options(box, images[i])
+                self.table.setCellWidget(i, 3, box)
+        finally:
+            self.table.blockSignals(False)
         self.table.clearSelection()
         self.status.setText(f"{len(rows)} 行歌词；图片或视频从所选行开始切换，... 表示同上；全部为 ... 时平均切换。")
 
     def rows(self):
         if not self.audio or not self.audio.is_file():
             raise ValueError("请先选择有效的音乐文件")
-        rows = [(float(self.table.item(i, 0).text()), float(self.table.item(i, 1).text()),
+        rows = [(self._time_seconds(i, 0), self._time_seconds(i, 1),
                  self.table.item(i, 2).text()) for i in range(self.table.rowCount())]
         validate(rows, duration(self.audio))
         return rows

@@ -132,6 +132,46 @@ def stamp(seconds):
     return f"{hours:02}:{mins:02}:{secs:02},{ms:03}"
 
 
+def timeline_time(seconds):
+    """Format timeline seconds as mm:ss.x."""
+    tenths = round(float(seconds) * 10)
+    minutes, remainder = divmod(tenths, 600)
+    secs, tenth = divmod(remainder, 10)
+    return f"{minutes:02}:{secs:02}.{tenth}"
+
+
+def parse_timeline_time(text):
+    """Parse mm:ss.x (or hh:mm:ss.x / plain seconds) into seconds."""
+    value = str(text).strip()
+    if not value:
+        raise ValueError("时间不能为空")
+    parts = value.split(":")
+    try:
+        if len(parts) == 1:
+            seconds = float(parts[0])
+        elif len(parts) == 2:
+            minutes, secs = int(parts[0]), float(parts[1])
+            if not 0 <= secs < 60:
+                raise ValueError("秒数必须在 0 到 60 之间")
+            seconds = minutes * 60 + secs
+        elif len(parts) == 3:
+            hours, minutes, secs = int(parts[0]), int(parts[1]), float(parts[2])
+            if not 0 <= minutes < 60 or not 0 <= secs < 60:
+                raise ValueError("时间格式无效")
+            seconds = hours * 3600 + minutes * 60 + secs
+        else:
+            raise ValueError("时间格式无效")
+    except ValueError as exc:
+        raise ValueError(f"无效的时间格式：{value}") from exc
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError(f"无效的时间格式：{value}")
+    return seconds
+
+
+def seconds_text(seconds):
+    return f"{round(float(seconds), 3):.3f}".rstrip("0").rstrip(".") or "0"
+
+
 def subtitle_file(path, cues):
     path.write_text("\n\n".join(f"{i}\n{stamp(a)} --> {stamp(b)}\n{s}"
                                 for i, (a, b, s) in enumerate(cues, 1)), encoding="utf-8")

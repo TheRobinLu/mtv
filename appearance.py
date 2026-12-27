@@ -1,11 +1,12 @@
+import subprocess
 from functools import lru_cache
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QByteArray, QSettings, Qt, QUrl
-from PySide6.QtGui import QDesktopServices, QIcon, QPainter, QPixmap
+from PySide6.QtCore import QByteArray, QFileInfo, QSettings, QSize, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QIcon, QImage, QImageReader, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
-from PySide6.QtWidgets import QFileDialog, QLabel, QMessageBox, QProgressBar
+from PySide6.QtWidgets import QFileDialog, QFileIconProvider, QLabel, QListView, QMessageBox, QProgressBar
 
 
 _PATHS = {
@@ -28,22 +29,141 @@ _PATHS = {
     "transition": "M3 5h8v14H3z M14 5h7v14h-7 M6 16l2-3",
     "tone": "M12 3s-7 8-7 12a7 7 0 0 0 14 0c0-4-7-12-7-12z M15 17l1-2",
     "title": "M3 5h18 M12 5v15 M8 20h8",
+    "delete": "M5 7h14 M9 7V4h6v3 M7 7l1 13h8l1-13 M10 11v6 M14 11v6",
+    "copy": "M8 8h11v12H8z M5 16V4h11",
+    "paste": "M8 5h8v3H8z M6 6H4v15h16V6h-2",
 }
 
 
-def open_file_dialog(parent, title, initial, file_filter, *, multiple=False):
+IMAGE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp"})
+VIDEO_SUFFIXES = frozenset({".mp4"})
+VISUAL_SUFFIXES = IMAGE_SUFFIXES | VIDEO_SUFFIXES
+_ORIGINAL_GET_OPEN_FILE_NAME = QFileDialog.getOpenFileName
+_ORIGINAL_GET_OPEN_FILE_NAMES = QFileDialog.getOpenFileNames
+_ORIGINAL_GET_SAVE_FILE_NAME = QFileDialog.getSaveFileName
+_THUMBNAIL_ICON_PROVIDER = None
+
+
+class ThumbnailIconProvider(QFileIconProvider):
+    def __init__(self):
+        super().__init__()
+        self._cache = {}
+
+    def icon(self, info):
+        if not isinstance(info, QFileInfo) or not info.isFile():
+            return super().icon(info)
+        suffix = f".{info.suffix().lower()}" if info.suffix() else ""
+        if suffix not in VISUAL_SUFFIXES:
+            return super().icon(info)
+        key = (info.filePath(), info.lastModified().toMSecsSinceEpoch(), info.size())
+        if key not in self._cache:
+            if len(self._cache) > 500:
+                self._cache.clear()
+            self._cache[key] = self._load_thumbnail(info.filePath(), suffix) or super().icon(info)
+        return self._cache[key]
+
+    def _load_thumbnail(self, path, suffix):
+        if suffix in IMAGE_SUFFIXES:
+            reader = QImageReader(path)
+            reader.setAutoTransform(True)
+            image = reader.read()
+        else:
+            image = self._video_frame(path)
+        if image.isNull():
+            return None
+        size = QSize(128, 128)
+        pixmap = QPixmap.fromImage(image).scaled(size, Qt.AspectRatioMode.KeepAspectRatio,
+                                                 Qt.TransformationMode.SmoothTransformation)
+        return QIcon(pixmap)
+
+    def _video_frame(self, path):
+        try:
+            from mtv import tool
+            completed = subprocess.run(
+                [tool("ffmpeg"), "-nostdin", "-v", "error", "-i", path, "-frames:v", "1",
+                 "-vf", "scale=128:128:force_original_aspect_ratio=decrease",
+                 "-f", "image2pipe", "-vcodec", "png", "-"],
+                capture_output=True, timeout=15)
+        except (ImportError, OSError, subprocess.SubprocessError, ValueError):
+            return QImage()
+        if completed.returncode:
+            return QImage()
+        return QImage.fromData(completed.stdout, "PNG")
+
+
+def thumbnail_icon_provider():
+    global _THUMBNAIL_ICON_PROVIDER
+    if _THUMBNAIL_ICON_PROVIDER is None:
+        _THUMBNAIL_ICON_PROVIDER = ThumbnailIconProvider()
+    return _THUMBNAIL_ICON_PROVIDER
+
+
+class ThumbnailFileDialog(QFileDialog):
+    def __init__(self, parent, title, directory, file_filter, multiple=False, *, save=False):
+        super().__init__(parent, title)
+        self.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+        self.setFileMode(QFileDialog.FileMode.AnyFile if save else
+                         (QFileDialog.FileMode.ExistingFiles if multiple
+                          else QFileDialog.FileMode.ExistingFile))
+        self.setAcceptMode(QFileDialog.AcceptMode.AcceptSave if save
+                           else QFileDialog.AcceptMode.AcceptOpen)
+        self.setIconProvider(thumbnail_icon_provider())
+        self.setViewMode(QFileDialog.ViewMode.List)
+        if directory:
+            target = Path(str(directory))
+            if target.is_dir():
+                folder, name = target, ""
+            else:
+                folder, name = target.parent, target.name
+            if folder.is_dir():
+                self.setDirectory(str(folder))
+            if name and save:
+                self.selectFile(name)
+        self.setNameFilter(file_filter)
+        for view in self.findChildren(QListView):
+            if view.objectName() == "listView":
+                view.setViewMode(QListView.ViewMode.IconMode)
+                view.setFlow(QListView.Flow.LeftToRight)
+                view.setResizeMode(QListView.ResizeMode.Adjust)
+                view.setMovement(QListView.Movement.Static)
+                view.setWrapping(True)
+                view.setGridSize(QSize(140, 140))
+                view.setIconSize(QSize(112, 112))
+        self.setMinimumSize(760, 460)
+
+
+def _remember_open_directory(parent, settings, selected, multiple):
+    if isinstance(selected, (list, tuple)):
+        if not selected:
+            return
+        path = selected[0]
+    else:
+        path = selected
+    if not path:
+        return
+    settings.setValue("last_open_directory", str(Path(path).resolve().parent))
+    settings.sync()
+    if settings.status() != settings.Status.NoError:
+        QMessageBox.warning(parent, "设置无法保存", "无法保存最近使用的文件夹。")
+
+
+def open_file_dialog(parent, title, initial, file_filter, *, multiple=False, thumbnails=None):
     settings = QSettings("MTVStudio", "LyricStudio")
     previous = settings.value("last_open_directory", "", type=str)
     directory = previous if previous and Path(previous).is_dir() else initial
     picker = QFileDialog.getOpenFileNames if multiple else QFileDialog.getOpenFileName
-    result = picker(parent, title, directory, file_filter)
-    selected = result[0]
-    if selected:
-        path = selected[0] if multiple else selected
-        settings.setValue("last_open_directory", str(Path(path).resolve().parent))
-        settings.sync()
-        if settings.status() != settings.Status.NoError:
-            QMessageBox.warning(parent, "设置无法保存", "无法保存最近使用的文件夹。")
+    original = _ORIGINAL_GET_OPEN_FILE_NAMES if multiple else _ORIGINAL_GET_OPEN_FILE_NAME
+    if thumbnails is None:
+        thumbnails = any(suffix in file_filter.lower() for suffix in VISUAL_SUFFIXES)
+    if thumbnails and picker is original:
+        dialog = ThumbnailFileDialog(parent, title, directory, file_filter, multiple)
+        accepted = dialog.exec()
+        selected = dialog.selectedFiles() if accepted else []
+        result = (selected, "") if multiple else (selected[0] if selected else "", "")
+    else:
+        result = picker(parent, title, directory, file_filter)
+        selected = result[0]
+    _remember_open_directory(parent, settings, selected, multiple)
     return result
 
 
@@ -55,13 +175,17 @@ def save_file_dialog(parent, title, initial, file_filter):
         directory = str(Path(previous) / initial_name) if initial_name else previous
     else:
         directory = str(initial)
-    result = QFileDialog.getSaveFileName(parent, title, directory, file_filter)
-    selected = result[0]
-    if selected:
-        settings.setValue("last_open_directory", str(Path(selected).resolve().parent))
-        settings.sync()
-        if settings.status() != settings.Status.NoError:
-            QMessageBox.warning(parent, "设置无法保存", "无法保存最近使用的文件夹。")
+    picker = QFileDialog.getSaveFileName
+    thumbnails = any(suffix in file_filter.lower() for suffix in VISUAL_SUFFIXES)
+    if thumbnails and picker is _ORIGINAL_GET_SAVE_FILE_NAME:
+        dialog = ThumbnailFileDialog(parent, title, directory, file_filter, save=True)
+        accepted = dialog.exec()
+        selected = dialog.selectedFiles() if accepted else []
+        result = (selected[0] if selected else "", "")
+    else:
+        result = picker(parent, title, directory, file_filter)
+        selected = result[0]
+    _remember_open_directory(parent, settings, selected, False)
     return result
 
 
