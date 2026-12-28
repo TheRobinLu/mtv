@@ -12,11 +12,11 @@ from PIL import Image, ImageDraw
 from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox, QPushButton, QSpinBox
 
 from appearance import ThumbnailFileDialog
-from image_motion import (AnimatedSource, EFFECTS, FRAMES, FPS, PAN_EFFECT, PAN_FPS, PAN_MAX_FRAMES,
-                          Motion, MotionDialog, PanFrame, PanMotion, VideoSource,
+from image_motion import (AnimatedSource, BRUSH_SHAPES, EFFECTS, FRAMES, FPS, PAN_EFFECT, PAN_FPS,
+                          PAN_MAX_FRAMES, Motion, MotionDialog, PanFrame, PanMotion, VideoSource,
                           export_animated_webp, export_frames, export_mp4, export_webp, motion_device, mp4_encoder)
 from mtv import tool
 
@@ -117,11 +117,11 @@ class MotionTests(unittest.TestCase):
             dialog = MotionDialog(None)
             with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
                 dialog.open_photo()
-            dialog.effect.setCurrentText(PAN_EFFECT)
+            dialog.select_effect(PAN_EFFECT)
             dialog.show()
             app.processEvents()
-            self.assertEqual(dialog.pan_duration.value(), 48)
-            self.assertEqual(dialog.pan_seconds.value(), 2)
+            self.assertEqual(dialog.pan_duration.value(), 96)
+            self.assertEqual(dialog.pan_seconds.value(), 4)
             dialog.preview()
             dialog.pan_duration_unit.setCurrentText("秒")
             self.assertTrue(dialog.timer.isActive())
@@ -323,7 +323,7 @@ class MotionTests(unittest.TestCase):
             dialog = MotionDialog(None)
             with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
                 dialog.open_photo()
-            dialog.effect.setCurrentText(PAN_EFFECT)
+            dialog.select_effect(PAN_EFFECT)
             dialog.show()
             app.processEvents()
             canvas = dialog.canvas
@@ -388,7 +388,7 @@ class MotionTests(unittest.TestCase):
             dialog = MotionDialog(None)
             with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
                 dialog.open_photo()
-            dialog.effect.setCurrentText(PAN_EFFECT)
+            dialog.select_effect(PAN_EFFECT)
             dialog.show()
             app.processEvents()
             for point, destination, fixed in (((1, 1), (23, 41), (90, 160)),
@@ -422,7 +422,7 @@ class MotionTests(unittest.TestCase):
                 dialog.open_photo()
             dialog.fill_mask(255)
             before = dialog.canvas.mask.tobytes()
-            dialog.effect.setCurrentText(PAN_EFFECT)
+            dialog.select_effect(PAN_EFFECT)
             dialog.show()
             app.processEvents()
             QTest.mouseClick(dialog.canvas, Qt.MouseButton.LeftButton, pos=QPoint(100, 80))
@@ -432,7 +432,7 @@ class MotionTests(unittest.TestCase):
             self.assertEqual(dialog.pan_end.value(), 67)
             self.assertEqual(dialog.canvas.mask.tobytes(), before)
             self.assertFalse(dialog.strength.isEnabled())
-            self.assertEqual(dialog.pan_duration.value(), 48)
+            self.assertEqual(dialog.pan_duration.value(), 96)
             self.assertIn(f"{PAN_FPS} 帧", dialog.pan_duration.toolTip())
             dialog.pan_duration.setValue(PAN_MAX_FRAMES + 1)
             self.assertEqual(dialog.pan_duration.value(), PAN_MAX_FRAMES)
@@ -455,7 +455,7 @@ class MotionTests(unittest.TestCase):
             dialog.preview()
             self.assertFalse(dialog.animation.round_trip)
             dialog.stop_preview()
-            dialog.effect.setCurrentIndex(0)
+            dialog.select_effect("水波微漾")
             self.assertTrue(dialog.strength.isEnabled())
             self.assertEqual(dialog.canvas.mask.tobytes(), before)
             dialog.reject()
@@ -470,7 +470,7 @@ class MotionTests(unittest.TestCase):
             with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
                 dialog.open_photo()
             self.assertEqual(dialog.photo.size, (1280, 720))
-            dialog.effect.setCurrentText(PAN_EFFECT)
+            dialog.select_effect(PAN_EFFECT)
             self.assertEqual(dialog.motion().photo.size, (608, 1080))
             dialog.animated_source = Mock()
             with self.assertRaisesRegex(ValueError, "静态"):
@@ -660,29 +660,329 @@ class MotionTests(unittest.TestCase):
         np.testing.assert_array_equal(np.asarray(bright)[np.asarray(mask) == 0],
                                       np.asarray(photo)[np.asarray(mask) == 0])
 
-    def test_zoom_preserves_full_resolution_mask_and_brush_coordinates(self):
+    def test_effect_groups_have_own_parameters_and_local_brush_controls(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        dialog = MotionDialog(None)
+        dialog.show()
+        app.processEvents()
+        for label in (dialog.group_label, dialog.effect_label, dialog.strength_label,
+                      dialog.duration_label, dialog.brush_shape_label, dialog.brush_size_label):
+            self.assertTrue(label.alignment() & Qt.AlignmentFlag.AlignRight)
+        self.assertEqual([dialog.effect_group.itemText(i) for i in range(dialog.effect_group.count())],
+                         ["波动", "粒子", "运镜", "万花筒"])
+        expected_groups = {
+            "波动": ["水波微漾", "窗帘轻摆", "枝叶摇曳", "长发飘逸"],
+            "粒子": ["细雨朦朦", "烟汽扰动", "星空闪烁", "飘雪"],
+            "运镜": ["运镜"],
+            "万花筒": ["分割聚合", "滚动"],
+        }
+        for group, effects in expected_groups.items():
+            dialog.effect_group.setCurrentText(group)
+            self.assertEqual([dialog.effect.itemText(i) for i in range(dialog.effect.count())], effects)
+        dialog.effect_group.setCurrentText("波动")
+        dialog.effect.setCurrentText("水波微漾")
+        self.assertEqual(set(dialog.parameter_widgets["水波微漾"]), {"density", "speed"})
+        self.assertEqual(dialog.parameter_widgets["水波微漾"]["density"].value(), 5)
+        self.assertIs(dialog.parameter_stack.currentWidget(), dialog.effect_panels["水波微漾"])
+        self.assertEqual([dialog.brush_shape.itemData(i, Qt.ItemDataRole.UserRole)
+                          for i in range(dialog.brush_shape.count())], list(BRUSH_SHAPES))
+        self.assertTrue(all(dialog.brush_shape.itemText(i) == ""
+                            for i in range(dialog.brush_shape.count())))
+        self.assertTrue(all(not dialog.brush_shape.itemIcon(i).isNull()
+                            for i in range(dialog.brush_shape.count())))
+        self.assertEqual(dialog.brush_shape.itemData(0, Qt.ItemDataRole.ToolTipRole),
+                         "笔刷形状：圆形")
+        self.assertEqual(dialog.canvas.shape, "圆形")
+        self.assertEqual(dialog.brush_size.value(), 18)
+        self.assertIs(dialog.radius, dialog.brush_size)
+        self.assertIs(dialog.shape, dialog.brush_shape)
+        self.assertTrue(dialog.brush_panel.isVisible())
+        for effect in EFFECTS:
+            with self.subTest(effect=effect):
+                dialog.select_effect(effect)
+                self.assertTrue(dialog.brush_panel.isVisible())
+        dialog.select_effect("飘雪")
+        self.assertEqual(set(dialog.parameter_widgets["飘雪"]), {"density", "size", "speed", "sway"})
+        self.assertIs(dialog.parameter_stack.currentWidget(), dialog.effect_panels["飘雪"])
+        dialog.select_effect(PAN_EFFECT)
+        self.assertFalse(dialog.strength.isEnabled())
+        self.assertTrue(dialog.pan_options.isVisible())
+        self.assertFalse(dialog.brush_panel.isVisible())
+        dialog.select_effect("水波微漾")
+        self.assertTrue(dialog.strength.isEnabled())
+        self.assertTrue(dialog.brush_panel.isVisible())
+        dialog.select_effect("分割聚合")
+        self.assertFalse(dialog.brush_panel.isVisible())
+        dialog.select_effect("水波微漾")
+        texts = [button.text() for button in dialog.findChildren(QPushButton)]
+        self.assertIn("全选", texts)
+        self.assertIn("清空", texts)
+        self.assertEqual(dialog.brush_size.suffix(), " px")
+        dialog.reject()
+
+    def test_kaleidoscope_group_is_placeholder_and_disabled(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "photo.png"
+            Image.new("RGBA", (64, 48), "red").save(path)
+            dialog = MotionDialog(None)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.open_photo()
+            dialog.effect_group.setCurrentText("万花筒")
+            dialog.show()
+            app.processEvents()
+            self.assertEqual(dialog.effect.currentText(), "分割聚合")
+            self.assertFalse(dialog.preview_button.isEnabled())
+            self.assertFalse(dialog.export_webp_button.isEnabled())
+            self.assertFalse(dialog.export_mp4_button.isEnabled())
+            self.assertIn("暂未实现", dialog.status.text())
+            self.assertIn("暂未实现", dialog.effect_panels["分割聚合"].findChild(QLabel).text())
+            with self.assertRaisesRegex(ValueError, "暂未实现"):
+                dialog.motion()
+            dialog.effect.setCurrentText("滚动")
+            self.assertFalse(dialog.preview_button.isEnabled())
+            dialog.effect_group.setCurrentText("波动")
+            self.assertTrue(dialog.preview_button.isEnabled())
+            dialog.reject()
+
+    def test_effect_parameters_change_motion_for_each_effect(self):
+        rng = np.random.default_rng(21)
+        photo = Image.fromarray(rng.integers(15, 240, (120, 140, 3), dtype=np.uint8)).convert("RGBA")
+        mask = Image.new("L", photo.size, 255)
+        changing = {
+            "水波微漾": ({"density": 5}, {"density": 11}),
+            "窗帘轻摆": ({"folds": 2}, {"folds": 7}),
+            "枝叶摇曳": ({"frequency": 2}, {"frequency": 7}),
+            "长发飘逸": ({"frequency": 2}, {"frequency": 7}),
+            "细雨朦朦": ({"density": 1}, {"density": 2.5}),
+            "烟汽扰动": ({"frequency": 2}, {"frequency": 7}),
+            "星空闪烁": ({"density": 1}, {"density": 2.5}),
+            "飘雪": ({"density": 1}, {"density": 2.5}),
+        }
+        for effect, (first, second) in changing.items():
+            with self.subTest(effect=effect):
+                a = np.asarray(Motion(photo, mask, effect, 80, params=first).frame(7))
+                b = np.asarray(Motion(photo, mask, effect, 80, params=second).frame(7))
+                self.assertFalse(np.array_equal(a, b))
+        for effect in EFFECTS:
+            with self.subTest(effect=effect, parameter="speed"):
+                default = Motion(photo, mask, effect, 80)
+                faster = Motion(photo, mask, effect, 80, params={"speed": 2})
+                self.assertFalse(np.array_equal(np.asarray(default.frame(7)),
+                                                np.asarray(faster.frame(7))))
+        self.assertFalse(np.array_equal(
+            np.asarray(Motion(photo, mask, "星空闪烁", 80, params={"ray_length": 0.5}).frame(0)),
+            np.asarray(Motion(photo, mask, "星空闪烁", 80, params={"ray_length": 2.5}).frame(0))))
+        self.assertFalse(np.array_equal(
+            np.asarray(Motion(photo, mask, "细雨朦朦", 80, params={"length": 0.5}).frame(0)),
+            np.asarray(Motion(photo, mask, "细雨朦朦", 80, params={"length": 2.5}).frame(0))))
+        self.assertFalse(np.array_equal(
+            np.asarray(Motion(photo, mask, "飘雪", 80, params={"size": 0.5}).frame(0)),
+            np.asarray(Motion(photo, mask, "飘雪", 80, params={"size": 2.5}).frame(0))))
+        self.assertFalse(np.array_equal(
+            np.asarray(Motion(photo, mask, "飘雪", 80, params={"sway": 0.5}).frame(12)),
+            np.asarray(Motion(photo, mask, "飘雪", 80, params={"sway": 2.5}).frame(12))))
+
+    def test_common_duration_sits_with_strength_and_controls_static_effects(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "photo.png"
+            Image.new("RGBA", (64, 48), "red").save(path)
+            dialog = MotionDialog(None)
+            dialog.show()
+            app.processEvents()
+            self.assertIs(dialog.duration_label, dialog.pan_duration_label)
+            self.assertEqual(dialog.duration_label.text(), "时长")
+            self.assertFalse(dialog.pan_options.isAncestorOf(dialog.pan_duration))
+            self.assertFalse(dialog.pan_options.isAncestorOf(dialog.pan_seconds))
+            self.assertEqual(dialog.pan_duration.value(), 48)
+            self.assertAlmostEqual(dialog.pan_seconds.value(), 4.0)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.open_photo()
+            dialog.fill_mask(255)
+            dialog.select_effect("细雨朦朦")
+            self.assertTrue(dialog.duration_control.isEnabled())
+            dialog.pan_seconds.setValue(1.5)
+            self.assertEqual(dialog.pan_duration.value(), 18)
+            motion = dialog.motion()
+            self.assertEqual((motion.frame_count, motion.fps), (18, 12))
+            output = Path(tmp) / "duration.webp"
+            export_webp(motion, output)
+            with Image.open(output) as result:
+                elapsed = 0
+                for index in range(result.n_frames):
+                    result.seek(index)
+                    result.load()
+                    elapsed += result.info["duration"]
+                self.assertAlmostEqual(elapsed, 1500, delta=3)
+            dialog.select_effect(PAN_EFFECT)
+            self.assertAlmostEqual(dialog.pan_seconds.value(), 1.5)
+            self.assertEqual(dialog.pan_duration.value(), 36)
+            self.assertEqual(dialog.motion().frame_count, 36)
+            dialog.select_effect("水波微漾")
+            self.assertAlmostEqual(dialog.pan_seconds.value(), 1.5)
+            self.assertEqual(dialog.pan_duration.value(), 18)
+            dialog.reject()
+
+    def test_animated_source_keeps_original_duration_with_duration_control_disabled(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "source.webp"
+            first = Image.new("RGBA", (32, 32), "red")
+            second = Image.new("RGBA", first.size, "blue")
+            first.save(path, save_all=True, append_images=[second], duration=[170, 310],
+                       loop=0, lossless=True)
+            dialog = MotionDialog(None)
+            dialog.show()
+            app.processEvents()
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.open_photo()
+            dialog.fill_mask(255)
+            self.assertFalse(dialog.duration_control.isEnabled())
+            self.assertEqual(dialog.pan_duration_unit.currentText(), "秒")
+            self.assertAlmostEqual(dialog.pan_seconds.value(), 0.48, places=3)
+            self.assertIn("原时长", dialog.pan_seconds.toolTip())
+            self.assertEqual(dialog.motion().frame_count, 48)
+            dialog.reject()
+
+    def test_dialog_passes_selected_effect_parameters_to_motion(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "photo.png"
+            Image.new("RGBA", (80, 60), "red").save(path)
+            dialog = MotionDialog(None)
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.open_photo()
+            dialog.select_effect("星空闪烁")
+            dialog.parameter_widgets["星空闪烁"]["density"].setValue(2.25)
+            dialog.parameter_widgets["星空闪烁"]["ray_length"].setValue(1.75)
+            dialog.strength.setValue(55)
+            with patch("image_motion.motion_device", return_value=("cpu", "CPU")), \
+                 patch("image_motion.Motion") as motion:
+                dialog.motion()
+            self.assertEqual(motion.call_args.args[2], "星空闪烁")
+            self.assertEqual(motion.call_args.args[3], 55)
+            self.assertAlmostEqual(motion.call_args.kwargs["params"]["density"], 2.25)
+            self.assertAlmostEqual(motion.call_args.kwargs["params"]["ray_length"], 1.75)
+            dialog.reject()
+
+    def test_snow_animates_falls_and_respects_mask_and_strength(self):
+        photo = Image.new("RGBA", (100, 120), (10, 20, 30, 255))
+        mask = Image.new("L", photo.size)
+        ImageDraw.Draw(mask).rectangle((20, 20, 80, 100), fill=255)
+        motion = Motion(photo, mask, "飘雪", 80)
+        self.assertGreater(len(motion.snowflakes), 0)
+        for x, y, *_ in motion.snowflakes:
+            self.assertGreater(mask.getpixel((x, y)), 0)
+        first, later = np.asarray(motion.frame(0)), np.asarray(motion.frame(16))
+        self.assertFalse(np.array_equal(first, later))
+        outside = np.asarray(mask) == 0
+        np.testing.assert_array_equal(first[outside], np.asarray(photo)[outside])
+        np.testing.assert_array_equal(first, np.asarray(motion.frame(FRAMES)))
+        self.assertGreater(np.abs(first.astype(int) - np.asarray(photo).astype(int)).mean(),
+                           np.abs(np.asarray(Motion(photo, mask, "飘雪", 20).frame(0)).astype(int)
+                                  - np.asarray(photo).astype(int)).mean())
+
+    def test_brush_shape_thickness_erase_and_zoom_map_to_full_resolution_mask(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "photo.png"
+        Image.new("RGBA", (1200, 800), "black").save(path)
+        dialog = MotionDialog(None)
+        dialog.resize(800, 600)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            dialog.open_photo()
+        dialog.show()
+        app.processEvents()
+        canvas = dialog.canvas
+        self.assertEqual(canvas.mask.size, (1200, 800))
+        self.assertIsNone(canvas.mask.getbbox())
+        self.assertTrue((np.asarray(canvas.mask) == 0).all())
+
+        def click_photo(x, y):
+            QTest.mouseClick(canvas, Qt.MouseButton.LeftButton,
+                             pos=QPoint(round(x * canvas.width() / 1200),
+                                        round(y * canvas.height() / 800)))
+            app.processEvents()
+
+        dialog.brush_size.setValue(8)
+        click_photo(400, 200)
+        small_area = int(np.asarray(canvas.mask).astype(bool).sum())
+        self.assertGreater(small_area, 0)
+        self.assertEqual(canvas.mask.getpixel((400, 200)), 255)
+        self.assertEqual(canvas.mask.getpixel((0, 0)), 0)
+        dialog.clear_button.click()
+        self.assertIsNone(canvas.mask.getbbox())
+        dialog.brush_size.setValue(24)
+        click_photo(400, 200)
+        large_area = int(np.asarray(canvas.mask).astype(bool).sum())
+        self.assertGreater(large_area, small_area * 2)
+        self.assertIs(canvas.radius, 24)
+
+        radius = max(1, round(dialog.brush_size.value() * 1200 / canvas.width()))
+        dialog.select_brush_shape("方形")
+        dialog.clear_button.click()
+        click_photo(400, 200)
+        self.assertEqual(canvas.mask.getpixel((400 + round(radius * 0.8), 200 + round(radius * 0.8))), 255)
+        dialog.select_brush_shape("圆形")
+        dialog.clear_button.click()
+        click_photo(400, 200)
+        self.assertEqual(canvas.mask.getpixel((400 + round(radius * 0.8), 200 + round(radius * 0.8))), 0)
+        dialog.select_brush_shape("横条")
+        dialog.clear_button.click()
+        click_photo(400, 200)
+        self.assertEqual(canvas.mask.getpixel((400 + radius, 200)), 255)
+        self.assertEqual(canvas.mask.getpixel((400, 200 + round(radius * 0.8))), 0)
+        dialog.select_brush_shape("竖条")
+        dialog.clear_button.click()
+        click_photo(400, 200)
+        self.assertEqual(canvas.mask.getpixel((400, 200 + radius)), 255)
+        self.assertEqual(canvas.mask.getpixel((400 + round(radius * 0.8), 200)), 0)
+        dialog.select_brush_shape("左斜")
+        dialog.clear_button.click()
+        click_photo(400, 200)
+        self.assertEqual(canvas.mask.getpixel((400 + radius, 200 + radius)), 255)
+        self.assertEqual(canvas.mask.getpixel((400 + radius, 200 - radius)), 0)
+        dialog.select_brush_shape("右斜")
+        dialog.clear_button.click()
+        click_photo(400, 200)
+        self.assertEqual(canvas.mask.getpixel((400 + radius, 200 - radius)), 255)
+        self.assertEqual(canvas.mask.getpixel((400 + radius, 200 + radius)), 0)
+
+        dialog.erase.setChecked(True)
+        click_photo(400, 200)
+        self.assertEqual(canvas.mask.getpixel((400, 200)), 0)
+        dialog.erase.setChecked(False)
+        dialog.select_brush_shape("圆形")
+        dialog.clear_button.click()
+        click_photo(400, 200)
+        before = canvas.mask.tobytes()
+        dialog.zoom.setValue(200)
+        app.processEvents()
+        self.assertEqual(canvas.mask.tobytes(), before)
+        self.assertGreater(dialog.scroll.horizontalScrollBar().maximum(), 0)
+        self.assertGreater(dialog.scroll.verticalScrollBar().maximum(), 0)
+        dialog.reject()
+
+    def test_zoom_keeps_view_center(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         app = QApplication.instance() or QApplication([])
         dialog = MotionDialog(None)
         dialog.resize(800, 600)
         dialog.canvas.load(Image.new("RGBA", (1200, 800), "black"))
-        dialog.canvas.radius = 2
         dialog.show()
         app.processEvents()
-
-        self.assertEqual(dialog.canvas.mask.size, (1200, 800))
-        QTest.mouseClick(dialog.canvas, Qt.MouseButton.LeftButton, pos=QPoint(210, 105))
-        self.assertEqual(dialog.canvas.mask.getpixel((400, 200)), 255)
-        before = dialog.canvas.mask.tobytes()
         dialog.zoom.setValue(200)
         app.processEvents()
-        self.assertEqual(dialog.canvas.mask.tobytes(), before)
         self.assertGreater(dialog.scroll.horizontalScrollBar().maximum(), 0)
         self.assertGreater(dialog.scroll.verticalScrollBar().maximum(), 0)
-        dialog.canvas.erase = True
-        QTest.mouseClick(dialog.canvas, Qt.MouseButton.LeftButton, pos=QPoint(420, 210))
-        self.assertEqual(dialog.canvas.mask.getpixel((400, 200)), 0)
-        self.assertEqual(dialog.canvas.mask.getpixel((397, 200)), 255)
         horizontal = dialog.scroll.horizontalScrollBar()
         vertical = dialog.scroll.verticalScrollBar()
         horizontal.setValue(round(horizontal.maximum() * 0.7))
@@ -697,6 +997,36 @@ class MotionTests(unittest.TestCase):
         self.assertAlmostEqual((vertical.value() + viewport.height() / 2) / dialog.canvas.height(),
                                center[1], delta=0.01)
         dialog.reject()
+
+    def test_brush_paints_local_region_used_by_dialog_motion(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "photo.png"
+            Image.new("RGBA", (120, 80), (20, 40, 60, 255)).save(path)
+            dialog = MotionDialog(None)
+            dialog.show()
+            app.processEvents()
+            with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+                dialog.open_photo()
+            dialog.select_effect("细雨朦朦")
+            with self.assertRaisesRegex(ValueError, "请先选择一个区域"):
+                dialog.motion()
+            dialog.brush_size.setValue(16)
+            canvas = dialog.canvas
+            QTest.mouseClick(canvas, Qt.MouseButton.LeftButton,
+                             pos=QPoint(round(30 * canvas.width() / 120), round(40 * canvas.height() / 80)))
+            app.processEvents()
+            dialog.preview_button.click()
+            app.processEvents()
+            self.assertTrue(hasattr(dialog, "animation"))
+            dialog.stop_preview()
+            frame = np.asarray(dialog.motion().frame(0))
+            source = np.asarray(Image.open(path).convert("RGBA"))
+            self.assertTrue(np.array_equal(frame[0, 0], source[0, 0]))
+            self.assertTrue(np.array_equal(frame[79, 119], source[79, 119]))
+            self.assertFalse(np.array_equal(frame, source))
+            dialog.reject()
 
     def test_new_effects_move_different_regions_and_follow_strength(self):
         rng = np.random.default_rng(42)

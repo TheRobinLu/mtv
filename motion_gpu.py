@@ -87,9 +87,9 @@ class CudaMotion:
             rgb = ((1 - opacity) * alpha * source[..., :3] + opacity * color)
             rgb /= (alpha + opacity * (1 - alpha)).clamp(min=1e-8)
         else:
-            phase = math.tau * (i % frames) / frames
+            phase = math.tau * (i % frames) / frames * self.motion.params.get("speed", 1.0)
             radius = max(1, round(min(width, height) / 500))
-            ray_length = max(5, round(min(width, height) / 50))
+            ray_length = max(5, round(min(width, height) / 50 * self.motion.params.get("ray_length", 1.0)))
             for stars, large in ((self.motion.stars, False), (self.motion.large_stars, True)):
                 if not stars:
                     continue

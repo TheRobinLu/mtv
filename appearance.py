@@ -32,6 +32,12 @@ _PATHS = {
     "delete": "M5 7h14 M9 7V4h6v3 M7 7l1 13h8l1-13 M10 11v6 M14 11v6",
     "copy": "M8 8h11v12H8z M5 16V4h11",
     "paste": "M8 5h8v3H8z M6 6H4v15h16V6h-2",
+    "brush_circle": "M12 4a8 8 0 1 0 .1 0z",
+    "brush_square": "M5 5h14v14H5z",
+    "brush_hbar": "M4 10h16v4H4z",
+    "brush_vbar": "M10 4h4v16h-4z",
+    "brush_diag_left": "M5 8L16 19L19 16L8 5z",
+    "brush_diag_right": "M19 8L8 19L5 16L16 5z",
 }
 
 

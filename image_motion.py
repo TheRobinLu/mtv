@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageOps, ImageQt
-from PySide6.QtCore import QEvent, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QHBoxLayout, QLabel,
                                QMessageBox, QPushButton, QScrollArea, QSpinBox, QStackedWidget, QVBoxLayout, QWidget)
@@ -20,10 +20,129 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QF
 from appearance import ExportProgress, StatusLabel, app_icon, icon, open_file_dialog, save_file_dialog
 from mtv import tool
 
-EFFECTS = ("水波微漾", "窗帘轻摆", "星空闪烁", "细雨朦朦", "烟汽扰动", "长发飘逸", "枝叶摇曳")
+WAVE_EFFECTS = ("水波微漾", "窗帘轻摆", "枝叶摇曳", "长发飘逸")
+PARTICLE_EFFECTS = ("细雨朦朦", "烟汽扰动", "星空闪烁", "飘雪")
 PAN_EFFECT = "运镜"
+KALEIDOSCOPE_EFFECTS = ("分割聚合", "滚动")
+EFFECT_GROUPS = {
+    "波动": WAVE_EFFECTS,
+    "粒子": PARTICLE_EFFECTS,
+    "运镜": (PAN_EFFECT,),
+    "万花筒": KALEIDOSCOPE_EFFECTS,
+}
+EFFECTS = WAVE_EFFECTS + PARTICLE_EFFECTS
 FPS, FRAMES = 12, 48
 PAN_MIN_FRAMES, PAN_MAX_FRAMES, PAN_FPS = 3, 4000, 24
+BRUSH_SHAPES = ("圆形", "方形", "横条", "竖条", "左斜", "右斜")
+BRUSH_ICONS = {
+    "圆形": "brush_circle",
+    "方形": "brush_square",
+    "横条": "brush_hbar",
+    "竖条": "brush_vbar",
+    "左斜": "brush_diag_left",
+    "右斜": "brush_diag_right",
+}
+
+
+@dataclass(frozen=True)
+class ParameterSpec:
+    key: str
+    label: str
+    minimum: float
+    maximum: float
+    default: float
+    step: float = 1
+    decimals: int = 0
+    suffix: str = ""
+    tooltip: str = ""
+
+
+@dataclass(frozen=True)
+class EffectSpec:
+    group: str
+    parameters: tuple = ()
+    supported: bool = True
+    hint: str = ""
+
+
+EFFECT_SPECS = {
+    "水波微漾": EffectSpec("波动", (
+        ParameterSpec("density", "波纹密度", 1, 12, 5, 1, 0, " 道", "横向波纹的疏密程度。"),
+        ParameterSpec("speed", "波动速度", 0.25, 4, 1, 0.25, 2, "×", "动图循环内波纹起伏的快慢。"),
+    ), hint="横向水波起伏，适合水面、倒影。"),
+    "窗帘轻摆": EffectSpec("波动", (
+        ParameterSpec("folds", "褶皱密度", 1, 8, 2, 1, 0, " 道", "布料褶皱的疏密程度。"),
+        ParameterSpec("speed", "摆动速度", 0.25, 4, 1, 0.25, 2, "×", "窗帘摆动的快慢。"),
+    ), hint="下方摆幅更大，适合窗帘、布料。"),
+    "枝叶摇曳": EffectSpec("波动", (
+        ParameterSpec("frequency", "枝叶密度", 1, 8, 2, 1, 0, "", "枝叶摆动的空间频率。"),
+        ParameterSpec("speed", "摇曳速度", 0.25, 4, 1, 0.25, 2, "×", "枝叶摇曳的快慢。"),
+    ), hint="上方摆幅更大，适合树枝、花草。"),
+    "长发飘逸": EffectSpec("波动", (
+        ParameterSpec("frequency", "发丝波动", 1, 8, 2, 1, 0, "", "发丝波动的空间频率。"),
+        ParameterSpec("speed", "飘逸速度", 0.25, 4, 1, 0.25, 2, "×", "长发飘动的快慢。"),
+    ), hint="下方摆幅更大，适合长发、飘带。"),
+    "细雨朦朦": EffectSpec("粒子", (
+        ParameterSpec("density", "雨量", 0.25, 3, 1, 0.25, 2, "×", "雨丝数量倍率。"),
+        ParameterSpec("length", "雨丝长度", 0.5, 3, 1, 0.25, 2, "×", "每根雨丝的长度倍率。"),
+        ParameterSpec("speed", "下落速度", 0.25, 4, 1, 0.25, 2, "×", "雨丝下落的快慢。"),
+    ), hint="全图叠加下落的细雨。"),
+    "烟汽扰动": EffectSpec("粒子", (
+        ParameterSpec("frequency", "扰动频率", 1, 8, 2, 1, 0, "", "烟汽扰动的空间频率。"),
+        ParameterSpec("speed", "飘动速度", 0.25, 4, 1, 0.25, 2, "×", "烟汽飘动的快慢。"),
+    ), hint="柔和扭曲画面，适合烟雾、热气。"),
+    "星空闪烁": EffectSpec("粒子", (
+        ParameterSpec("density", "星星数量", 0.25, 3, 1, 0.25, 2, "×", "星星和大型星光的数量倍率。"),
+        ParameterSpec("speed", "闪烁速度", 0.25, 4, 1, 0.25, 2, "×", "星光闪烁的快慢。"),
+        ParameterSpec("ray_length", "星光长度", 0.5, 3, 1, 0.25, 2, "×", "大型星光光芒的长度倍率。"),
+    ), hint="全图随机闪烁星光，适合夜空。"),
+    "飘雪": EffectSpec("粒子", (
+        ParameterSpec("density", "雪量", 0.25, 3, 1, 0.25, 2, "×", "雪花数量倍率。"),
+        ParameterSpec("size", "雪花大小", 0.5, 3, 1, 0.25, 2, "×", "雪花半径倍率。"),
+        ParameterSpec("speed", "飘落速度", 0.25, 4, 1, 0.25, 2, "×", "雪花下落的快慢。"),
+        ParameterSpec("sway", "飘动幅度", 0.25, 3, 1, 0.25, 2, "×", "雪花左右飘动的幅度。"),
+    ), hint="全图飘落雪花，适合雪景。"),
+    PAN_EFFECT: EffectSpec("运镜", hint="拖动画框设置起点 A 与终点 B，做成推拉或平移运镜。"),
+    "分割聚合": EffectSpec("万花筒", supported=False, hint="对一张照片进行分割聚合，暂未实现。"),
+    "滚动": EffectSpec("万花筒", supported=False, hint="对一张照片进行万花筒滚动，暂未实现。"),
+}
+
+
+def effect_parameters(effect, values=None):
+    spec = EFFECT_SPECS.get(effect)
+    if spec is None:
+        raise ValueError(f"不支持的特效：{effect}")
+    if not spec.supported:
+        raise ValueError(f"「{effect}」暂未实现。")
+    values = values or {}
+    result = {}
+    for parameter in spec.parameters:
+        value = values.get(parameter.key, parameter.default)
+        try:
+            number = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{parameter.label}参数无效。") from exc
+        if not math.isfinite(number):
+            raise ValueError(f"{parameter.label}参数无效。")
+        result[parameter.key] = max(parameter.minimum, min(parameter.maximum, number))
+    return result
+
+
+def field_label(text, tooltip=""):
+    label = QLabel(text)
+    label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+    if tooltip:
+        label.setToolTip(tooltip)
+    return label
+
+
+def add_field(layout, label, widget, spacing=2):
+    pair = QHBoxLayout()
+    pair.setContentsMargins(0, 0, 0, 0)
+    pair.setSpacing(spacing)
+    pair.addWidget(label)
+    pair.addWidget(widget)
+    layout.addLayout(pair)
 
 
 def motion_device(prefer_gpu=True):
@@ -42,15 +161,22 @@ class Motion:
     frame_count = FRAMES
     fps = FPS
 
-    def __init__(self, photo, mask, effect, strength, *, device="cpu"):
+    def __init__(self, photo, mask, effect, strength, *, device="cpu", params=None, frame_count=None):
+        spec = EFFECT_SPECS.get(effect)
+        if spec is None:
+            raise ValueError(f"不支持的特效：{effect}")
+        if not spec.supported:
+            raise ValueError(f"「{effect}」暂未实现。")
         bounds = mask.getbbox()
         if not bounds:
-            raise ValueError("请先涂选一个区域，或点击「全选」。")
+            raise ValueError("请先选择一个区域。")
         self.photo = photo
         self.effect = effect
+        self.params = effect_parameters(effect, params)
+        self.frame_count = FRAMES if frame_count is None else max(1, int(frame_count))
         self.strength = strength / 100
         self.mask = mask.filter(ImageFilter.GaussianBlur(max(0.7, min(photo.size) / 550)))
-        # Feather inside the painted region, leaving everything outside unchanged.
+        # Feather inside the selected region, leaving everything outside unchanged.
         self.mask = Image.composite(self.mask, Image.new("L", photo.size), mask)
         self.bounds = bounds
         x0, y0, x1, y1 = bounds
@@ -58,24 +184,42 @@ class Motion:
         self.stars = []
         self.large_stars = []
         self.raindrops = []
+        self.snowflakes = []
         if effect == "星空闪烁":
             ys, xs = np.nonzero(np.asarray(mask))
-            count = min(len(xs), max(1, round(120 * len(xs) / (photo.width * photo.height))))
+            density = self.params["density"]
+            count = min(len(xs), max(1, round(120 * density * len(xs) / (photo.width * photo.height))))
             for idx in rng.choice(len(xs), count, replace=False):
                 self.stars.append((int(xs[idx]), int(ys[idx]), rng.uniform(0, math.tau),
                                    int(rng.integers(1, 4))))
-            count = min(len(xs), max(1, round(5 * len(xs) / (photo.width * photo.height))))
+            count = min(len(xs), max(1, round(5 * density * len(xs) / (photo.width * photo.height))))
             for idx in rng.choice(len(xs), count, replace=False):
                 self.large_stars.append((int(xs[idx]), int(ys[idx]), rng.uniform(0, math.tau),
                                          int(rng.integers(1, 4)), rng.uniform(0.8, 1.3)))
         elif effect == "细雨朦朦":
             ys, xs = np.nonzero(np.asarray(mask))
-            count = min(6000, max(1, round(len(xs) * 0.003)))
+            count = min(6000, max(1, round(len(xs) * 0.003 * self.params["density"])))
+            length_factor = self.params["length"]
+            speed = self.params["speed"]
             for idx in rng.choice(len(xs), count, replace=True):
                 self.raindrops.append((int(xs[idx]), int(ys[idx]),
-                                       max(2, round(photo.height * rng.uniform(0.006, 0.018))),
-                                       max(1, round(photo.height * rng.uniform(0.3, 1.2))),
+                                       max(2, round(photo.height * rng.uniform(0.006, 0.018) * length_factor)),
+                                       max(1, round(photo.height * rng.uniform(0.3, 1.2) * speed)),
                                        round(rng.uniform(45, 105) * self.strength)))
+        elif effect == "飘雪":
+            ys, xs = np.nonzero(np.asarray(mask))
+            count = min(1000, max(1, round(len(xs) * 0.0012 * self.params["density"])))
+            size = self.params["size"]
+            speed = self.params["speed"]
+            sway_factor = self.params["sway"]
+            base_radius = max(1, min(photo.size) / 220)
+            for idx in rng.choice(len(xs), count, replace=True):
+                radius = max(1, round(base_radius * rng.uniform(0.6, 1.4) * size))
+                travel = max(1, round(photo.height * rng.uniform(0.25, 0.65) * speed))
+                offset = rng.uniform(0, math.tau)
+                sway = max(1.0, min(photo.size) * 0.035 * rng.uniform(0.4, 1.2) * sway_factor)
+                alpha = max(1, min(255, round(rng.uniform(140, 240) * self.strength)))
+                self.snowflakes.append((int(xs[idx]), int(ys[idx]), radius, travel, offset, sway, alpha))
         self.amplitude = min(x1 - x0, y1 - y0) * (.009 if effect == "水波微漾" else .026) * self.strength
         self.device = device
         self.gpu = None
@@ -85,14 +229,14 @@ class Motion:
 
     def frame(self, i, photo=None):
         photo = self.photo if photo is None else photo
-        phase = math.tau * (i % FRAMES) / FRAMES
+        base_phase = math.tau * (i % self.frame_count) / self.frame_count
         if self.gpu and self.effect in ("细雨朦朦", "星空闪烁"):
-            return self.gpu.overlay(photo, i, FRAMES)
+            return self.gpu.overlay(photo, i, self.frame_count)
         if self.effect == "细雨朦朦":
             rain = Image.new("RGBA", photo.size)
             draw = ImageDraw.Draw(rain)
             for x, y, length, travel, opacity in self.raindrops:
-                top = (y + round(travel * (i % FRAMES) / FRAMES)) % photo.height
+                top = (y + round(travel * (i % self.frame_count) / self.frame_count)) % photo.height
                 bottom = top + length - 1
                 color = (210, 225, 255, opacity)
                 if bottom < photo.height:
@@ -103,6 +247,7 @@ class Motion:
             moved = Image.alpha_composite(photo, rain)
             moved.putalpha(photo.getchannel("A"))
         elif self.effect == "星空闪烁":
+            phase = base_phase * self.params["speed"]
             light = Image.new("L", photo.size)
             draw = ImageDraw.Draw(light)
             radius = max(1, round(min(photo.size) / 500))
@@ -117,7 +262,7 @@ class Motion:
             rays = Image.new("L", photo.size)
             glow = Image.new("L", photo.size)
             ray_draw, glow_draw = ImageDraw.Draw(rays), ImageDraw.Draw(glow)
-            ray_length = max(5, round(min(photo.size) / 50))
+            ray_length = max(5, round(min(photo.size) / 50 * self.params["ray_length"]))
             for x, y, angle, speed, size in self.large_stars:
                 v = brightness(angle, speed)
                 length = max(3, round(ray_length * size))
@@ -131,25 +276,38 @@ class Motion:
             light = ImageChops.lighter(light, rays)
             moved = Image.composite(Image.new("RGBA", photo.size, (255, 255, 255)), photo, light)
             moved.putalpha(photo.getchannel("A"))
+        elif self.effect == "飘雪":
+            snow = Image.new("RGBA", photo.size)
+            draw = ImageDraw.Draw(snow)
+            for x, y, radius, travel, offset, sway, alpha in self.snowflakes:
+                top = (y + travel * (i % self.frame_count) / self.frame_count) % photo.height
+                center_x = (x + sway * math.sin(base_phase + offset)) % photo.width
+                draw.ellipse((round(center_x) - radius, round(top) - radius,
+                              round(center_x) + radius, round(top) + radius),
+                             fill=(255, 255, 255, alpha))
+            moved = Image.alpha_composite(photo, snow)
+            moved.putalpha(photo.getchannel("A"))
         elif self.effect in ("烟汽扰动", "长发飘逸", "枝叶摇曳"):
             x0, y0, x1, y1 = self.bounds
             width, height = x1 - x0, y1 - y0
             amplitude = min(width, height) * 0.045 * self.strength
+            phase = base_phase * self.params["speed"]
+            frequency = self.params["frequency"]
 
             def point(x, y):
                 u, t = (x - x0) / width, (y - y0) / height
                 if self.effect == "烟汽扰动":
-                    dx = amplitude * (0.65 * math.sin(phase + math.tau * 2 * t + 2 * u)
+                    dx = amplitude * (0.65 * math.sin(phase + math.tau * frequency * t + 2 * u)
                                       + 0.35 * math.sin(2 * phase + math.tau * t + 4 * u))
                     dy = amplitude * 0.35 * math.sin(phase + math.tau * t + 3 * u)
                 elif self.effect == "长发飘逸":
                     sway = t ** 1.5
-                    dx = amplitude * sway * (0.75 * math.sin(phase - 2 * t + 2 * u)
+                    dx = amplitude * sway * (0.75 * math.sin(phase - frequency * t + frequency * u)
                                              + 0.25 * math.sin(2 * phase + math.tau * u - t))
                     dy = amplitude * 0.15 * sway * math.sin(phase + math.tau * u)
                 else:
                     sway = (1 - t) ** 1.5
-                    dx = amplitude * sway * (0.75 * math.sin(phase + 2 * u + 2 * t)
+                    dx = amplitude * sway * (0.75 * math.sin(phase + frequency * u + frequency * t)
                                              + 0.25 * math.sin(2 * phase + math.tau * u))
                     dy = amplitude * 0.2 * sway * math.sin(phase + math.tau * u + t)
                 return x + dx, y + dy
@@ -169,11 +327,12 @@ class Motion:
             moved = Image.composite(moved, photo, moved.getchannel("A"))
         else:
             x0, y0, x1, y1 = self.bounds
+            phase = base_phase * self.params.get("speed", 1.0)
             def offset(y):
                 t = (y-y0) / (y1-y0)
                 if self.effect == "水波微漾":
-                    return self.amplitude * math.sin(phase + math.tau * 5*t)
-                return self.amplitude * t*t * math.sin(phase - 2*t)
+                    return self.amplitude * math.sin(phase + math.tau * self.params["density"] * t)
+                return self.amplitude * t*t * math.sin(phase - self.params["folds"] * t)
             mesh = []
             step = max(1, (y1-y0)//80)
             for top in range(y0, y1, step):
@@ -549,13 +708,14 @@ class Canvas(QLabel):
     pan_frame_changed = Signal(int)
 
     def __init__(self):
-        super().__init__("打开照片后，在要动的地方涂抹")
+        super().__init__("打开图片或视频后，用笔刷涂抹需要局部动效的区域")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setScaledContents(True)
         self.photo = None
         self.last = None
         self.editing = True
         self.radius = 18
+        self.shape = BRUSH_SHAPES[0]
         self.erase = False
         self.zoom = 100
         self.pan_enabled = False
@@ -568,6 +728,7 @@ class Canvas(QLabel):
         self.photo = photo.copy()
         self.fit_scale = min(1, 680 / photo.width, 420 / photo.height)
         self.mask = Image.new("L", self.photo.size)
+        self.last = None
         height = min(1, photo.width * 16 / (9 * photo.height))
         self.pan_frames = [PanFrame(0, 0, height), PanFrame(1, 0, height)]
         self.set_zoom(self.zoom)
@@ -611,19 +772,54 @@ class Canvas(QLabel):
                         draw.rectangle((x-radius, y-radius, x+radius, y+radius), fill=color)
             self.show_image(image)
         else:
-            tint = Image.new("RGBA", self.photo.size, (37, 220, 198))
-            self.show_image(Image.composite(tint, self.photo, self.mask.point(lambda v: v//3)))
+            if self.mask.getbbox():
+                tint = Image.new("RGBA", self.photo.size, (37, 220, 198))
+                self.show_image(Image.composite(tint, self.photo, self.mask.point(lambda v: v//3)))
+            else:
+                self.show_image(self.photo.copy())
+
+    def stamp(self, draw, x, y, radius, ink):
+        if self.shape == "方形":
+            draw.rectangle((x - radius, y - radius, x + radius, y + radius), fill=ink)
+        elif self.shape in ("横条", "竖条"):
+            long_radius = max(1, round(radius * 1.5))
+            short_radius = max(1, round(radius * 0.35))
+            if self.shape == "横条":
+                draw.rectangle((x - long_radius, y - short_radius,
+                                x + long_radius, y + short_radius), fill=ink)
+            else:
+                draw.rectangle((x - short_radius, y - long_radius,
+                                x + short_radius, y + long_radius), fill=ink)
+        elif self.shape in ("左斜", "右斜"):
+            angle = math.pi / 4 if self.shape == "左斜" else -math.pi / 4
+            long_radius = radius * 1.5
+            short_radius = radius * 0.35
+            dx, dy = math.cos(angle) * long_radius, math.sin(angle) * long_radius
+            px, py = -math.sin(angle) * short_radius, math.cos(angle) * short_radius
+            draw.polygon(((x + dx + px, y + dy + py), (x + dx - px, y + dy - py),
+                          (x - dx - px, y - dy - py), (x - dx + px, y - dy + py)), fill=ink)
+        else:
+            draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=ink)
 
     def paint_at(self, event):
+        if not self.photo:
+            return
         x = int(event.position().x() * self.photo.width / self.width())
         y = int(event.position().y() * self.photo.height / self.height())
-        r = max(1, round(self.radius * self.photo.width / self.width()))
-        draw = ImageDraw.Draw(self.mask)
+        radius = max(1, round(self.radius * self.photo.width / self.width()))
         ink = 0 if self.erase else 255
+        draw = ImageDraw.Draw(self.mask)
         if self.last:
-            draw.line([self.last, (x, y)], fill=ink, width=2*r)
-        draw.ellipse((x-r, y-r, x+r, y+r), fill=ink)
-        self.last = x, y
+            x0, y0 = self.last
+            distance = math.hypot(x - x0, y - y0)
+            step = max(1, round(radius * 0.5))
+            for index in range(1, max(2, math.ceil(distance / step) + 1)):
+                progress = index / max(1, math.ceil(distance / step))
+                self.stamp(draw, round(x0 + (x - x0) * progress),
+                           round(y0 + (y - y0) * progress), radius, ink)
+        else:
+            self.stamp(draw, x, y, radius, ink)
+        self.last = (x, y)
         self.overlay()
 
     def mousePressEvent(self, event):
@@ -706,26 +902,67 @@ class MotionDialog(QDialog):
         self.preview_frames = None
         self.setWindowTitle("素材动效")
         self.setWindowIcon(app_icon())
-        self.resize(880, 650)
+        self.resize(1040, 660)
+        self._duration_seconds = FRAMES / FPS
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         layout.addLayout(top)
         load = QPushButton(icon("open"), "打开图片/视频")
         load.clicked.connect(self.open_photo)
         top.addWidget(load)
+        self.effect_group = QComboBox()
+        self.effect_group.addItems(tuple(EFFECT_GROUPS))
+        self.effect_group.setToolTip("特效分组：波动、粒子、运镜、万花筒。")
+        self.group_label = field_label("分组")
+        add_field(top, self.group_label, self.effect_group)
         self.effect = QComboBox()
-        self.effect.addItems((*EFFECTS, PAN_EFFECT))
-        self.effect.setToolTip("细雨：涂选雨幕区域；烟汽：涂选烟雾区域；长发：从发根向下涂选；枝叶：从枝干向上涂选。")
-        top.addWidget(self.effect)
+        self.effect.addItems(EFFECT_GROUPS[self.effect_group.currentText()])
+        self.effect_label = field_label("特效")
+        add_field(top, self.effect_label, self.effect)
         self.strength = QSpinBox()
         self.strength.setRange(1, 100)
         self.strength.setValue(70)
         self.strength.setSuffix("%")
-        self.strength_label = QLabel("强度")
-        top.addWidget(self.strength_label)
-        top.addWidget(self.strength)
+        self.strength.setToolTip("公用强度，对当前分组中的特效生效。")
+        self.strength_label = field_label("强度", self.strength.toolTip())
+        add_field(top, self.strength_label, self.strength)
+        self.pan_duration_label = field_label("时长", "公共时长：静图按所选时长导出，动图/视频保留原时长。")
+        self.pan_duration = QSpinBox()
+        self.pan_duration.setRange(PAN_MIN_FRAMES, PAN_MAX_FRAMES)
+        self.pan_duration.setValue(FRAMES)
+        self.pan_duration.setSuffix(" 帧")
+        self.pan_duration.valueChanged.connect(self.stop_preview)
+        self.pan_seconds = QDoubleSpinBox()
+        self.pan_seconds.setDecimals(3)
+        self.pan_seconds.setRange(PAN_MIN_FRAMES / PAN_FPS, PAN_MAX_FRAMES / PAN_FPS)
+        self.pan_seconds.setSingleStep(1 / FPS)
+        self.pan_seconds.setValue(FRAMES / FPS)
+        self.pan_seconds.setSuffix(" 秒")
+        self.pan_seconds.setKeyboardTracking(False)
+        for field in (self.pan_duration, self.pan_seconds):
+            field.lineEdit().installEventFilter(self)
+        self.pan_duration.valueChanged.connect(self.sync_pan_seconds)
+        self.pan_seconds.valueChanged.connect(self.set_pan_seconds)
+        self.pan_duration_stack = QStackedWidget()
+        self.pan_duration_stack.addWidget(self.pan_duration)
+        self.pan_duration_stack.addWidget(self.pan_seconds)
+        self.pan_duration_unit = QComboBox()
+        self.pan_duration_unit.addItems(("帧", "秒"))
+        self.pan_duration_unit.currentIndexChanged.connect(self.pan_duration_stack.setCurrentIndex)
+        self.duration_control = QWidget()
+        duration_row = QHBoxLayout(self.duration_control)
+        duration_row.setContentsMargins(0, 0, 0, 0)
+        duration_row.setSpacing(2)
+        duration_row.addWidget(self.pan_duration_stack)
+        duration_row.addWidget(self.pan_duration_unit)
+        add_field(top, self.pan_duration_label, self.duration_control, 4)
+        self.duration_label = self.pan_duration_label
+        self.duration_frames = self.pan_duration
+        self.duration_seconds = self.pan_seconds
+        self.duration_unit = self.pan_duration_unit
         self.canvas = Canvas()
-        top.addWidget(QLabel("缩放"))
+        self.zoom_label = field_label("缩放")
+        top.addWidget(self.zoom_label)
         zoom_out = QPushButton("-")
         zoom_out.setFixedWidth(32)
         zoom_out.setToolTip("缩小视图")
@@ -747,11 +984,10 @@ class MotionDialog(QDialog):
         self.pan_options = QWidget()
         pan = QHBoxLayout(self.pan_options)
         pan.setContentsMargins(0, 0, 0, 0)
-        pan.addWidget(QLabel("调整画框："))
         self.pan_target = QComboBox()
         self.pan_target.addItems(("起点 A", "终点 B"))
         self.pan_target.currentIndexChanged.connect(self.update_pan)
-        pan.addWidget(self.pan_target)
+        add_field(pan, field_label("调整画框："), self.pan_target)
         self.pan_start = QSpinBox()
         self.pan_end = QSpinBox()
         for index, (label, box, value) in enumerate((("起点 A", self.pan_start, 0), ("终点 B", self.pan_end, 100))):
@@ -759,47 +995,28 @@ class MotionDialog(QDialog):
             box.setValue(value)
             box.setSuffix("%")
             box.setToolTip("0% 为最左侧，100% 为最右侧")
-            pan.addWidget(QLabel(label))
-            pan.addWidget(box)
+            add_field(pan, field_label(label), box)
             box.valueChanged.connect(lambda value, i=index: self.set_pan_percent(i, value))
-        pan.addWidget(QLabel("模式"))
         self.pan_mode = QComboBox()
         self.pan_mode.addItem("往返", True)
         self.pan_mode.addItem("单向", False)
         self.pan_mode.setToolTip("单向从 A 移动到 B；循环播放时会从 B 跳回 A。")
         self.pan_mode.currentIndexChanged.connect(self.update_pan)
-        pan.addWidget(self.pan_mode)
-        self.pan_duration_label = QLabel("往返时长")
-        pan.addWidget(self.pan_duration_label)
-        self.pan_duration = QSpinBox()
-        self.pan_duration.setRange(PAN_MIN_FRAMES, PAN_MAX_FRAMES)
-        self.pan_duration.setValue(FRAMES)
-        self.pan_duration.setSuffix(" 帧")
-        self.pan_duration.setToolTip(f"每秒 {PAN_FPS} 帧；往返时长包含去程和回程。")
-        self.pan_duration.valueChanged.connect(self.stop_preview)
-        self.pan_seconds = QDoubleSpinBox()
-        self.pan_seconds.setDecimals(3)
-        self.pan_seconds.setRange(PAN_MIN_FRAMES / PAN_FPS, PAN_MAX_FRAMES / PAN_FPS)
-        self.pan_seconds.setSingleStep(1 / PAN_FPS)
-        self.pan_seconds.setValue(FRAMES / PAN_FPS)
-        self.pan_seconds.setSuffix(" 秒")
-        self.pan_seconds.setKeyboardTracking(False)
-        self.pan_seconds.setToolTip(f"每秒 {PAN_FPS} 帧，时长四舍五入到最近的帧。")
-        for field in (self.pan_duration, self.pan_seconds):
-            field.lineEdit().installEventFilter(self)
-        self.pan_duration.valueChanged.connect(self.sync_pan_seconds)
-        self.pan_seconds.valueChanged.connect(self.set_pan_seconds)
-        self.pan_duration_stack = QStackedWidget()
-        self.pan_duration_stack.addWidget(self.pan_duration)
-        self.pan_duration_stack.addWidget(self.pan_seconds)
-        pan.addWidget(self.pan_duration_stack)
-        self.pan_duration_unit = QComboBox()
-        self.pan_duration_unit.addItems(("帧", "秒"))
-        self.pan_duration_unit.currentIndexChanged.connect(self.pan_duration_stack.setCurrentIndex)
-        pan.addWidget(self.pan_duration_unit)
+        add_field(pan, field_label("模式"), self.pan_mode)
         pan.addStretch()
-        layout.addWidget(self.pan_options)
-        self.pan_options.hide()
+        self.effect_panels = {PAN_EFFECT: self.pan_options}
+        self.parameter_widgets = {}
+        self.parameter_stack = QStackedWidget()
+        for effects in EFFECT_GROUPS.values():
+            for name in effects:
+                if name == PAN_EFFECT:
+                    continue
+                panel, widgets = self.build_parameter_panel(name)
+                self.effect_panels[name] = panel
+                self.parameter_widgets[name] = widgets
+                self.parameter_stack.addWidget(panel)
+        self.parameter_stack.addWidget(self.pan_options)
+        layout.addWidget(self.parameter_stack)
         self.canvas.pan_frame_changed.connect(self.sync_pan_percent)
         devices = QHBoxLayout()
         layout.addLayout(devices)
@@ -816,26 +1033,56 @@ class MotionDialog(QDialog):
         layout.addWidget(self.scroll, 1)
         edit = QHBoxLayout()
         layout.addLayout(edit)
-        edit.addWidget(QLabel("笔刷半径"))
-        self.radius = QSpinBox()
-        self.radius.setRange(2, 100)
-        self.radius.setValue(self.canvas.radius)
-        self.radius.setToolTip("缩放视图时保持屏幕上的笔刷大小")
-        self.radius.valueChanged.connect(lambda n: setattr(self.canvas, "radius", n))
-        edit.addWidget(self.radius)
+        self.brush_panel = QWidget()
+        brush_layout = QHBoxLayout(self.brush_panel)
+        brush_layout.setContentsMargins(0, 0, 0, 0)
+        self.brush_shape = QComboBox()
+        self.brush_shape.setIconSize(QSize(20, 20))
+        self.brush_shape.setFixedWidth(58)
+        for shape in BRUSH_SHAPES:
+            self.brush_shape.addItem(icon(BRUSH_ICONS[shape]), "")
+            index = self.brush_shape.count() - 1
+            self.brush_shape.setItemData(index, shape, Qt.ItemDataRole.UserRole)
+            self.brush_shape.setItemData(index, shape, Qt.ItemDataRole.AccessibleTextRole)
+            self.brush_shape.setItemData(index, f"笔刷形状：{shape}", Qt.ItemDataRole.ToolTipRole)
+        self.brush_shape.setToolTip("笔刷形状：" + "、".join(BRUSH_SHAPES) + "。")
+        self.brush_shape.currentIndexChanged.connect(self.set_brush_shape)
+        self.brush_shape_label = field_label("形状", self.brush_shape.toolTip())
+        add_field(brush_layout, self.brush_shape_label, self.brush_shape)
+        self.brush_size = QSpinBox()
+        self.brush_size.setRange(2, 100)
+        self.brush_size.setValue(self.canvas.radius)
+        self.brush_size.setSuffix(" px")
+        self.brush_size.setToolTip("笔刷粗细；缩放视图时保持屏幕上的笔刷大小。")
+        self.brush_size.valueChanged.connect(lambda value: setattr(self.canvas, "radius", value))
+        self.brush_size_label = field_label("粗细", self.brush_size.toolTip())
+        add_field(brush_layout, self.brush_size_label, self.brush_size)
+        self.radius = self.brush_size
+        self.shape = self.brush_shape
         self.erase = QCheckBox("擦除")
-        self.erase.toggled.connect(lambda on: setattr(self.canvas, "erase", on))
-        edit.addWidget(self.erase)
-        self.mask_buttons = []
-        for label, fn in [("全选", lambda: self.fill_mask(255)), ("清空", lambda: self.fill_mask(0)),
-                          ("预览 / 停止", self.preview), ("导出 WebP", self.export),
-                          ("导出 MP4", lambda: self.export(format="mp4"))]:
-            button = QPushButton(label)
-            button.clicked.connect(fn)
+        self.erase.setToolTip("勾选后涂抹会擦除已选区域。")
+        self.erase.toggled.connect(lambda checked: setattr(self.canvas, "erase", checked))
+        brush_layout.addWidget(self.erase)
+        self.select_all_button = QPushButton("全选")
+        self.select_all_button.clicked.connect(lambda: self.fill_mask(255))
+        self.clear_button = QPushButton("清空")
+        self.clear_button.clicked.connect(lambda: self.fill_mask(0))
+        self.mask_buttons = [self.select_all_button, self.clear_button]
+        brush_layout.addWidget(self.select_all_button)
+        brush_layout.addWidget(self.clear_button)
+        edit.addWidget(self.brush_panel)
+        edit.addStretch()
+        self.preview_button = QPushButton("预览 / 停止")
+        self.preview_button.clicked.connect(self.preview)
+        self.export_webp_button = QPushButton("导出 WebP")
+        self.export_webp_button.clicked.connect(self.export)
+        self.export_mp4_button = QPushButton("导出 MP4")
+        self.export_mp4_button.clicked.connect(lambda: self.export(format="mp4"))
+        self.action_buttons = [self.preview_button, self.export_webp_button, self.export_mp4_button]
+        for button in self.action_buttons:
             edit.addWidget(button)
-            if label in ("全选", "清空"):
-                self.mask_buttons.append(button)
-        self.status = StatusLabel("涂选区域 → 预览 → 导出 WebP：静图 4 秒，动图/视频保留原时长（最长边 1280 像素）")
+        self.status = StatusLabel("打开图片或视频 → 选择分组和特效 → 用笔刷涂抹局部区域并调整参数 → 预览 / 导出 WebP："
+                                  "静图按所选时长，动图/视频保留原时长（最长边 1280 像素）")
         status_bar = QHBoxLayout()
         status_bar.addWidget(self.status, 1)
         self.export_progress = ExportProgress()
@@ -843,10 +1090,66 @@ class MotionDialog(QDialog):
         layout.addLayout(status_bar)
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
-        self.effect.currentIndexChanged.connect(self.stop_preview)
+        self.effect_group.currentTextChanged.connect(self.group_changed)
+        self.effect.currentIndexChanged.connect(self.update_pan)
         self.strength.valueChanged.connect(self.stop_preview)
         self.prefer_gpu.toggled.connect(self.reset_device)
-        self.effect.currentIndexChanged.connect(self.update_pan)
+        self.update_pan()
+
+    def build_parameter_panel(self, effect):
+        spec = EFFECT_SPECS[effect]
+        panel = QWidget()
+        row = QHBoxLayout(panel)
+        row.setContentsMargins(0, 0, 0, 0)
+        widgets = {}
+        if not spec.parameters:
+            row.addWidget(QLabel(spec.hint or "暂未实现。"))
+            row.addStretch()
+            return panel, widgets
+        for parameter in spec.parameters:
+            label = field_label(parameter.label, parameter.tooltip)
+            if parameter.decimals:
+                box = QDoubleSpinBox()
+                box.setDecimals(parameter.decimals)
+                box.setRange(parameter.minimum, parameter.maximum)
+                box.setSingleStep(parameter.step)
+                box.setValue(parameter.default)
+            else:
+                box = QSpinBox()
+                box.setRange(int(parameter.minimum), int(parameter.maximum))
+                box.setSingleStep(int(parameter.step))
+                box.setValue(int(parameter.default))
+            box.setSuffix(parameter.suffix)
+            box.setKeyboardTracking(False)
+            if parameter.tooltip:
+                box.setToolTip(parameter.tooltip)
+            box.valueChanged.connect(self.stop_preview)
+            add_field(row, label, box, 4)
+            widgets[parameter.key] = box
+        row.addStretch()
+        return panel, widgets
+
+    def select_effect(self, name):
+        spec = EFFECT_SPECS[name]
+        self.effect_group.setCurrentText(spec.group)
+        self.effect.setCurrentText(name)
+
+    def set_brush_shape(self, index):
+        if index >= 0:
+            self.canvas.shape = self.brush_shape.itemData(index, Qt.ItemDataRole.UserRole)
+
+    def select_brush_shape(self, shape):
+        index = self.brush_shape.findData(shape, Qt.ItemDataRole.UserRole)
+        if index >= 0:
+            self.brush_shape.setCurrentIndex(index)
+
+    def group_changed(self, group):
+        self.effect.blockSignals(True)
+        self.effect.clear()
+        self.effect.addItems(EFFECT_GROUPS.get(group, ()))
+        self.effect.setCurrentIndex(0)
+        self.effect.blockSignals(False)
+        self.update_pan()
 
     def reset_device(self):
         self.stop_preview()
@@ -860,34 +1163,114 @@ class MotionDialog(QDialog):
                     return True
         return super().eventFilter(watched, event)
 
+    def duration_bounds(self):
+        fps = PAN_FPS if self.effect.currentText() == PAN_EFFECT else FPS
+        minimum = max(1, math.floor(PAN_MIN_FRAMES * fps / PAN_FPS + 0.5))
+        maximum = max(minimum, math.floor(PAN_MAX_FRAMES * fps / PAN_FPS + 0.5))
+        return minimum, maximum, fps
+
+    def update_duration_state(self):
+        effect = self.effect.currentText()
+        spec = EFFECT_SPECS.get(effect)
+        minimum, maximum, fps = self.duration_bounds()
+        if spec is not None and not spec.supported:
+            self.duration_control.setEnabled(False)
+            self.pan_duration.setToolTip("暂未实现。")
+            self.pan_seconds.setToolTip("暂未实现。")
+            return
+        if self.animated_source is not None:
+            seconds = self.animated_source.duration / 1000
+            if self.pan_duration_unit.currentIndex() != 1:
+                self.pan_duration_unit.setCurrentIndex(1)
+            self.duration_control.setEnabled(False)
+            self.pan_seconds.blockSignals(True)
+            self.pan_duration.blockSignals(True)
+            self.pan_seconds.setRange(PAN_MIN_FRAMES / PAN_FPS, max(PAN_MAX_FRAMES / PAN_FPS, seconds))
+            self.pan_seconds.setValue(seconds)
+            self.pan_duration.setRange(minimum, maximum)
+            self.pan_duration.setValue(max(minimum, min(maximum, math.floor(seconds * fps + 0.5))))
+            self.pan_seconds.blockSignals(False)
+            self.pan_duration.blockSignals(False)
+            self.pan_duration.setToolTip("动图/视频保留源素材原时长。")
+            self.pan_seconds.setToolTip("动图/视频保留源素材原时长。")
+            return
+        self.duration_control.setEnabled(True)
+        frames = max(minimum, min(maximum, math.floor(self._duration_seconds * fps + 0.5)))
+        self._duration_seconds = frames / fps
+        self.pan_duration.blockSignals(True)
+        self.pan_seconds.blockSignals(True)
+        self.pan_duration.setRange(minimum, maximum)
+        self.pan_duration.setValue(frames)
+        self.pan_seconds.setRange(PAN_MIN_FRAMES / PAN_FPS, PAN_MAX_FRAMES / PAN_FPS)
+        self.pan_seconds.setSingleStep(1 / fps)
+        self.pan_seconds.setValue(frames / fps)
+        self.pan_duration.blockSignals(False)
+        self.pan_seconds.blockSignals(False)
+        if effect == PAN_EFFECT:
+            self.pan_duration.setToolTip(f"每秒 {PAN_FPS} 帧；往返时长包含去程和回程。")
+            self.pan_seconds.setToolTip(f"每秒 {PAN_FPS} 帧，时长四舍五入到最近的帧。")
+        else:
+            self.pan_duration.setToolTip(f"每秒 {FPS} 帧；静图按所选时长导出，动图/视频保留原时长。")
+            self.pan_seconds.setToolTip(f"每秒 {FPS} 帧，时长四舍五入到最近的帧；静图按所选时长导出。")
+
     def sync_pan_seconds(self, frames):
+        if self.animated_source is not None:
+            return
+        fps = self.duration_bounds()[2]
+        self._duration_seconds = frames / fps
         blocked = self.pan_seconds.blockSignals(True)
-        self.pan_seconds.setValue(frames / PAN_FPS)
+        self.pan_seconds.setValue(frames / fps)
         self.pan_seconds.blockSignals(blocked)
 
     def set_pan_seconds(self, seconds):
-        self.pan_duration.setValue(math.floor(seconds * PAN_FPS + 0.5))
-        self.sync_pan_seconds(self.pan_duration.value())
+        if self.animated_source is not None:
+            return
+        self.stop_preview()
+        minimum, maximum, fps = self.duration_bounds()
+        frames = max(minimum, min(maximum, math.floor(seconds * fps + 0.5)))
+        self._duration_seconds = frames / fps
+        blocked = self.pan_duration.blockSignals(True)
+        self.pan_duration.setValue(frames)
+        self.pan_duration.blockSignals(blocked)
+        blocked = self.pan_seconds.blockSignals(True)
+        self.pan_seconds.setValue(frames / fps)
+        self.pan_seconds.blockSignals(blocked)
 
     def update_pan(self, *_):
         self.stop_preview()
-        enabled = self.effect.currentText() == PAN_EFFECT
-        self.pan_options.setVisible(enabled)
+        effect = self.effect.currentText()
+        if not effect:
+            return
+        spec = EFFECT_SPECS[effect]
+        enabled = effect == PAN_EFFECT
+        unsupported = not spec.supported
+        self.parameter_stack.setCurrentWidget(self.effect_panels[effect])
+        self.effect.setToolTip(spec.hint)
         round_trip = self.pan_mode.currentData()
-        self.pan_duration_label.setText("往返时长" if round_trip else "单向时长")
-        self.strength_label.setEnabled(not enabled)
-        self.strength.setEnabled(not enabled)
-        self.radius.setEnabled(not enabled)
-        self.erase.setEnabled(not enabled)
-        for button in self.mask_buttons:
-            button.setEnabled(not enabled)
+        if enabled:
+            self.pan_duration_label.setText("往返时长" if round_trip else "单向时长")
+        else:
+            self.pan_duration_label.setText("时长")
+        self.strength_label.setEnabled(not enabled and not unsupported)
+        self.strength.setEnabled(not enabled and not unsupported)
+        self.brush_panel.setVisible(spec.supported and not enabled)
+        for button in self.action_buttons:
+            button.setEnabled(not unsupported)
         self.canvas.pan_enabled = enabled
         self.canvas.pan_index = self.pan_target.currentIndex()
+        self.update_duration_state()
+        if unsupported:
+            if self.source:
+                self.status.setText(f"{effect}：暂未实现。")
+            return
         if self.source:
             self.canvas.overlay()
             if enabled:
                 hint = "时长为完整往返一次。" if round_trip else "时长为 A 到 B；循环播放时会跳回起点。"
                 self.status.setText("选择起点 A 或终点 B；拖动画框移动，拖动角点缩放。 " + hint)
+            else:
+                self.status.set_file("", self.source,
+                                     "　用笔刷涂抹需要局部动效的区域，青色表示已选；可调整形状和粗细。")
 
     def set_pan_percent(self, index, value):
         if not self.canvas.photo or not self.canvas.pan_frames:
@@ -947,7 +1330,9 @@ class MotionDialog(QDialog):
         self.canvas.load(photo)
         for index in range(2):
             self.sync_pan_percent(index)
-        hint = "　请选择起点 A 和终点 B，拖动角点缩放。" if self.canvas.pan_enabled else "　请涂选效果区域，青色表示已选。"
+        self.update_duration_state()
+        hint = ("　请选择起点 A 和终点 B，拖动角点缩放。" if self.canvas.pan_enabled
+                else "　用笔刷涂抹需要局部动效的区域，青色表示已选；可调整形状和粗细。")
         self.status.set_file("", self.source, hint)
 
     def fill_mask(self, value):
@@ -970,9 +1355,13 @@ class MotionDialog(QDialog):
             self.canvas.overlay()
 
     def motion(self):
+        effect = self.effect.currentText()
+        spec = EFFECT_SPECS.get(effect)
+        if spec is None or not spec.supported:
+            raise ValueError(f"「{effect}」暂未实现。")
         if not self.source:
             raise ValueError("请先打开图片或视频。")
-        if self.effect.currentText() == PAN_EFFECT:
+        if effect == PAN_EFFECT:
             if self.animated_source:
                 raise ValueError("左右运镜仅支持静态横屏图片。")
             with Image.open(self.source) as image:
@@ -987,8 +1376,11 @@ class MotionDialog(QDialog):
             return animation
         device, label = motion_device(self.prefer_gpu.isChecked())
         self.device_info.setText(f"{label}；WebP 编码：CPU")
+        params = {key: box.value() for key, box in self.parameter_widgets[effect].items()}
+        frame_count = None if self.animated_source is not None else self.pan_duration.value()
         return Motion(self.photo, self.canvas.mask.resize(self.photo.size, Image.Resampling.NEAREST),
-                      self.effect.currentText(), self.strength.value(), device=device)
+                      effect, self.strength.value(), device=device, params=params,
+                      frame_count=frame_count)
 
     def preview(self):
         if self.timer.isActive():

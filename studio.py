@@ -20,9 +20,10 @@ from mtv import (ASPECT_RATIOS, FULL_LABEL, OPENING_DURATION, TEXT_EFFECTS, TONE
 
 ROOT = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 PROJECT_FILTER = "MTV 项目 (*.json)"
-APP_VERSION = "0.9.0"
+APP_VERSION = "0.9.2"
 
 APP_CHANGES = """
+0.9.2: - 重构素材编辑功能
 0.9.1:
   - 增加音频剪辑功能
   - 选择素材/文件以及保存时可显示缩略图
