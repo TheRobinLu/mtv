@@ -74,12 +74,22 @@ class CudaMotion:
         if self.motion.effect == "细雨朦朦":
             drops = self.tensor(self.motion.raindrops, torch.float32)
             if len(drops):
-                offsets = torch.arange(int(drops[:, 2].max().item()), device=self.device)
-                tops = (drops[:, 1] + torch.round(drops[:, 3] * (i % frames) / frames)) % height
-                ys = (tops[:, None].long() + offsets) % height
-                xs = drops[:, 0, None].long().expand_as(ys)
+                offsets = torch.arange(int(drops[:, 2].max().item()), device=self.device,
+                                       dtype=torch.float32)
+                angle = math.radians(self.motion.params.get("angle", 0.0))
+                dx, dy = math.sin(angle), math.cos(angle)
+                phase = torch.tensor((i % frames) / frames, device=self.device)
+                bx0, by0, bx1, by1 = self.motion.bounds
+                bw, bh = bx1 - bx0, by1 - by0
+                travel = drops[:, 3] * phase
+                x0 = torch.remainder(drops[:, 0] - bx0 + dx * travel, bw)
+                y0 = torch.remainder(drops[:, 1] - by0 + dy * travel, bh)
+                xs = bx0 + torch.remainder(torch.round(x0[:, None] + dx * offsets[None, :]),
+                                           bw).long()
+                ys = by0 + torch.remainder(torch.round(y0[:, None] + dy * offsets[None, :]),
+                                           bh).long()
                 values = drops[:, 4, None].expand_as(ys)
-                valid = offsets < drops[:, 2, None]
+                valid = offsets[None, :] < drops[:, 2, None]
                 light.scatter_reduce_(0, (ys * width + xs)[valid], values[valid], reduce="amax")
             opacity = light.reshape(height, width, 1) / 255
             color = self.tensor([210, 225, 255], torch.float32)

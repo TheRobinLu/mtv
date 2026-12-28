@@ -8,9 +8,9 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFilter
 from PySide6.QtCore import QEvent, QPoint, QPointF, QSettings, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QMessageBox, QPushButton, QSpinBox
 
@@ -705,6 +705,15 @@ class MotionTests(unittest.TestCase):
         dialog.select_effect("飘雪")
         self.assertEqual(set(dialog.parameter_widgets["飘雪"]), {"density", "size", "speed", "sway"})
         self.assertIs(dialog.parameter_stack.currentWidget(), dialog.effect_panels["飘雪"])
+        dialog.select_effect("细雨朦朦")
+        self.assertEqual(set(dialog.parameter_widgets["细雨朦朦"]),
+                         {"density", "length", "angle", "speed"})
+        angle = dialog.parameter_widgets["细雨朦朦"]["angle"]
+        self.assertEqual((angle.minimum(), angle.maximum(), angle.value()), (-60, 60, 0))
+        self.assertEqual(angle.suffix(), "°")
+        dialog.select_effect("烟汽扰动")
+        self.assertEqual(set(dialog.parameter_widgets["烟汽扰动"]),
+                         {"density", "size", "sway", "speed"})
         dialog.select_effect(PAN_EFFECT)
         self.assertFalse(dialog.strength.isEnabled())
         self.assertTrue(dialog.pan_options.isVisible())
@@ -757,7 +766,7 @@ class MotionTests(unittest.TestCase):
             "枝叶摇曳": ({"frequency": 2}, {"frequency": 7}),
             "长发飘逸": ({"frequency": 2}, {"frequency": 7}),
             "细雨朦朦": ({"density": 1}, {"density": 2.5}),
-            "烟汽扰动": ({"frequency": 2}, {"frequency": 7}),
+            "烟汽扰动": ({"density": 0.5}, {"density": 2.5}),
             "星空闪烁": ({"density": 1}, {"density": 2.5}),
             "飘雪": ({"density": 1}, {"density": 2.5}),
         }
@@ -779,11 +788,20 @@ class MotionTests(unittest.TestCase):
             np.asarray(Motion(photo, mask, "细雨朦朦", 80, params={"length": 0.5}).frame(0)),
             np.asarray(Motion(photo, mask, "细雨朦朦", 80, params={"length": 2.5}).frame(0))))
         self.assertFalse(np.array_equal(
+            np.asarray(Motion(photo, mask, "细雨朦朦", 80, params={"angle": -45}).frame(0)),
+            np.asarray(Motion(photo, mask, "细雨朦朦", 80, params={"angle": 45}).frame(0))))
+        self.assertFalse(np.array_equal(
             np.asarray(Motion(photo, mask, "飘雪", 80, params={"size": 0.5}).frame(0)),
             np.asarray(Motion(photo, mask, "飘雪", 80, params={"size": 2.5}).frame(0))))
         self.assertFalse(np.array_equal(
             np.asarray(Motion(photo, mask, "飘雪", 80, params={"sway": 0.5}).frame(12)),
             np.asarray(Motion(photo, mask, "飘雪", 80, params={"sway": 2.5}).frame(12))))
+        self.assertFalse(np.array_equal(
+            np.asarray(Motion(photo, mask, "烟汽扰动", 80, params={"size": 0.5}).frame(0)),
+            np.asarray(Motion(photo, mask, "烟汽扰动", 80, params={"size": 2.5}).frame(0))))
+        self.assertFalse(np.array_equal(
+            np.asarray(Motion(photo, mask, "烟汽扰动", 80, params={"sway": 0.5}).frame(12)),
+            np.asarray(Motion(photo, mask, "烟汽扰动", 80, params={"sway": 2.5}).frame(12))))
 
     def test_common_duration_sits_with_strength_and_controls_static_effects(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -887,6 +905,42 @@ class MotionTests(unittest.TestCase):
         self.assertGreater(np.abs(first.astype(int) - np.asarray(photo).astype(int)).mean(),
                            np.abs(np.asarray(Motion(photo, mask, "飘雪", 20).frame(0)).astype(int)
                                   - np.asarray(photo).astype(int)).mean())
+
+    def test_smoke_particles_rise_fade_loop_and_respect_mask_and_strength(self):
+        photo = Image.new("RGBA", (100, 100), (10, 20, 30, 255))
+        full_mask = Image.new("L", photo.size, 255)
+        motion = Motion(photo, full_mask, "烟汽扰动", 80)
+        self.assertGreater(len(motion.smoke_particles), 0)
+        self.assertTrue(all(len(particle) == 11 for particle in motion.smoke_particles))
+        first, later = np.asarray(motion.frame(0)), np.asarray(motion.frame(16))
+        self.assertFalse(np.array_equal(first, later))
+        np.testing.assert_array_equal(first, np.asarray(motion.frame(FRAMES)))
+
+        single = Motion(photo, full_mask, "烟汽扰动", 80)
+        single.smoke_particles = [(50.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 100.0,
+                                   0.0, 1.0, 1.0)]
+        np.testing.assert_array_equal(np.asarray(single.frame(0)), np.asarray(photo))
+        quarter = np.asarray(single.frame(FRAMES // 4))
+        middle = np.asarray(single.frame(FRAMES // 2))
+        self.assertGreater(quarter[75, 50, 0], 20)
+        self.assertGreater(middle[50, 50, 0], 50)
+        np.testing.assert_array_equal(np.asarray(single.frame(FRAMES)),
+                                      np.asarray(single.frame(0)))
+
+        mask = Image.new("L", photo.size)
+        ImageDraw.Draw(mask).rectangle((20, 20, 80, 100), fill=255)
+        masked = Motion(photo, mask, "烟汽扰动", 80)
+        frame = np.asarray(masked.frame(12))
+        self.assertGreater(masked.mask.getpixel((18, 50)), 0)
+        self.assertEqual(masked.mask.getpixel((5, 50)), 0)
+        outside = np.asarray(mask) == 0
+        self.assertGreater(np.abs(frame[outside].astype(int)
+                                  - np.asarray(photo)[outside].astype(int)).sum(), 0)
+        far = np.asarray(mask.filter(ImageFilter.MaxFilter(17))) == 0
+        np.testing.assert_array_equal(frame[far], np.asarray(photo)[far])
+        self.assertGreater(np.abs(frame.astype(int) - np.asarray(photo).astype(int)).mean(),
+                           np.abs(np.asarray(Motion(photo, mask, "烟汽扰动", 20).frame(12))
+                                  .astype(int) - np.asarray(photo).astype(int)).mean())
 
     def test_brush_shape_thickness_erase_and_zoom_map_to_full_resolution_mask(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -998,6 +1052,43 @@ class MotionTests(unittest.TestCase):
                                center[1], delta=0.01)
         dialog.reject()
 
+    def test_ctrl_wheel_zooms_image_in_and_out(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "photo.png"
+        Image.new("RGBA", (600, 400), "black").save(path)
+        dialog = MotionDialog(None)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            dialog.open_photo()
+        dialog.show()
+        app.processEvents()
+
+        def wheel(target, delta, modifiers=Qt.KeyboardModifier.ControlModifier):
+            event = QWheelEvent(QPointF(10, 10), QPointF(10, 10), QPoint(0, 0), QPoint(0, delta),
+                                Qt.MouseButton.NoButton, modifiers,
+                                Qt.ScrollPhase.NoScrollPhase, False)
+            QApplication.sendEvent(target, event)
+            app.processEvents()
+
+        self.assertEqual(dialog.zoom.value(), 100)
+        wheel(dialog.canvas, 120)
+        self.assertEqual(dialog.zoom.value(), 125)
+        wheel(dialog.scroll.viewport(), 120)
+        self.assertEqual(dialog.zoom.value(), 150)
+        wheel(dialog.canvas, -120)
+        self.assertEqual(dialog.zoom.value(), 125)
+        wheel(dialog.canvas, -120, Qt.KeyboardModifier.NoModifier)
+        self.assertEqual(dialog.zoom.value(), 125)
+        dialog.zoom.setValue(dialog.zoom.minimum())
+        wheel(dialog.canvas, -120)
+        self.assertEqual(dialog.zoom.value(), 25)
+        dialog.zoom.setValue(dialog.zoom.maximum())
+        wheel(dialog.canvas, 120)
+        self.assertEqual(dialog.zoom.value(), 800)
+        dialog.reject()
+
     def test_brush_paints_local_region_used_by_dialog_motion(self):
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         app = QApplication.instance() or QApplication([])
@@ -1027,6 +1118,47 @@ class MotionTests(unittest.TestCase):
             self.assertTrue(np.array_equal(frame[79, 119], source[79, 119]))
             self.assertFalse(np.array_equal(frame, source))
             dialog.reject()
+
+    def test_thin_brush_shapes_keep_fixed_2px_side_width(self):
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        app = QApplication.instance() or QApplication([])
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        path = Path(temp.name) / "photo.png"
+        Image.new("RGBA", (1200, 800), "black").save(path)
+        dialog = MotionDialog(None)
+        dialog.resize(800, 600)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(str(path), "")):
+            dialog.open_photo()
+        dialog.show()
+        app.processEvents()
+        canvas = dialog.canvas
+        self.assertIn("2px", dialog.brush_size.toolTip())
+
+        def paint(shape, size):
+            dialog.select_brush_shape(shape)
+            dialog.brush_size.setValue(size)
+            dialog.clear_button.click()
+            QTest.mouseClick(canvas, Qt.MouseButton.LeftButton,
+                             pos=QPoint(round(400 * canvas.width() / 1200),
+                                        round(200 * canvas.height() / 800)))
+            app.processEvents()
+            return np.asarray(canvas.mask).astype(bool)
+
+        for shape in ("横条", "竖条", "左斜", "右斜"):
+            with self.subTest(shape=shape):
+                small = paint(shape, 8)
+                small_side = (int(small[:, 400].sum()) if shape != "竖条"
+                              else int(small[200, :].sum()))
+                small_area = int(small.sum())
+                large = paint(shape, 24)
+                large_side = (int(large[:, 400].sum()) if shape != "竖条"
+                              else int(large[200, :].sum()))
+                large_area = int(large.sum())
+                self.assertEqual(small_side, large_side)
+                self.assertEqual(small_side, 2 if shape in ("横条", "竖条") else 3)
+                self.assertGreater(large_area, small_area * 2)
+        dialog.reject()
 
     def test_new_effects_move_different_regions_and_follow_strength(self):
         rng = np.random.default_rng(42)
@@ -1096,6 +1228,7 @@ class MotionTests(unittest.TestCase):
         mask = Image.new("L", first.size)
         ImageDraw.Draw(mask).rectangle((10, 10, 69, 69), fill=255)
         outside = np.asarray(mask) == 0
+        far = np.asarray(mask.filter(ImageFilter.MaxFilter(17))) == 0
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "source.webp"
             first.save(path, save_all=True, append_images=[second], duration=[170, 310], loop=0, lossless=True)
@@ -1106,7 +1239,12 @@ class MotionTests(unittest.TestCase):
                     export_animated_webp(Motion(first, mask, effect, 100), source, output_path)
                     with Image.open(output_path) as output:
                         frame = np.asarray(output.convert("RGBA"))
-                        np.testing.assert_array_equal(frame[outside], np.asarray(first)[outside])
+                        if effect == "烟汽扰动":
+                            self.assertGreater(np.abs(frame[outside].astype(int)
+                                                      - np.asarray(first)[outside].astype(int)).sum(), 0)
+                            np.testing.assert_array_equal(frame[far], np.asarray(first)[far])
+                        else:
+                            np.testing.assert_array_equal(frame[outside], np.asarray(first)[outside])
                         self.assertFalse(np.array_equal(frame, np.asarray(first)))
                         duration = 0
                         for index in range(output.n_frames):
@@ -1283,19 +1421,77 @@ class MotionTests(unittest.TestCase):
         self.assertGreater(falling.getpixel((40, 32))[0], 0)
         np.testing.assert_array_equal(np.asarray(animation.frame(FRAMES)), np.asarray(first))
 
+    def test_rain_stays_continuous_over_partial_mask(self):
+        photo = Image.new("RGBA", (320, 240), (0, 0, 0, 255))
+        mask = Image.new("L", photo.size)
+        ImageDraw.Draw(mask).rectangle((80, 60, 240, 180), fill=255)
+        animation = Motion(photo, mask, "细雨朦朦", 80)
+        counts = []
+        for i in range(FRAMES):
+            active = np.asarray(animation.frame(i))[:, :, 0] > 0
+            counts.append((int(active.sum()), int(active[:120].sum()), int(active[120:].sum())))
+        totals = [count[0] for count in counts]
+        self.assertGreater(min(totals), 0)
+        self.assertGreaterEqual(min(totals), max(totals) * 0.8)
+        for total, top, bottom in counts[FRAMES - FPS:]:
+            self.assertGreater(total, 0)
+            self.assertGreater(top, 0)
+            self.assertGreater(bottom, 0)
+        np.testing.assert_array_equal(np.asarray(animation.frame(0)),
+                                      np.asarray(animation.frame(FRAMES)))
+
+    def test_snow_stays_continuous_over_partial_mask(self):
+        photo = Image.new("RGBA", (320, 240), (0, 0, 0, 255))
+        mask = Image.new("L", photo.size)
+        ImageDraw.Draw(mask).rectangle((80, 60, 240, 180), fill=255)
+        animation = Motion(photo, mask, "飘雪", 80)
+        counts = []
+        for i in range(FRAMES):
+            active = np.asarray(animation.frame(i))[:, :, 0] > 0
+            counts.append((int(active.sum()), int(active[:120].sum()), int(active[120:].sum())))
+        totals = [count[0] for count in counts]
+        self.assertGreater(min(totals), 0)
+        self.assertGreaterEqual(min(totals), max(totals) * 0.8)
+        for total, top, bottom in counts[FRAMES - FPS:]:
+            self.assertGreater(total, 0)
+            self.assertGreater(top, 0)
+            self.assertGreater(bottom, 0)
+        np.testing.assert_array_equal(np.asarray(animation.frame(0)),
+                                      np.asarray(animation.frame(FRAMES)))
+
+    def test_rain_fall_angle_tilts_streak_and_movement(self):
+        photo = Image.new("RGBA", (100, 100), (0, 0, 0, 255))
+        mask = Image.new("L", photo.size, 255)
+        for angle, endpoint in ((45, 26), (-45, 14)):
+            with self.subTest(angle=angle):
+                animation = Motion(photo, mask, "细雨朦朦", 100, params={"angle": angle})
+                animation.raindrops = [(20, 10, 10, 48, 120)]
+                first = animation.frame(0)
+                self.assertGreater(first.getpixel((endpoint, 16))[0], 0)
+                self.assertEqual(first.getpixel((40 - endpoint, 16)), photo.getpixel((40 - endpoint, 16)))
+                later = animation.frame(12)
+                self.assertFalse(np.array_equal(np.asarray(first), np.asarray(later)))
+                np.testing.assert_array_equal(np.asarray(animation.frame(FRAMES)), np.asarray(first))
+
     def test_mask_and_loop_for_each_effect(self):
         rng = np.random.default_rng(12)
         photo = Image.fromarray(rng.integers(0, 180, (100, 160, 3), dtype=np.uint8)).convert("RGBA")
         mask = Image.new("L", photo.size)
         ImageDraw.Draw(mask).rectangle((35, 18, 131, 80), fill=255)
         outside = np.asarray(mask) == 0
+        far = np.asarray(mask.filter(ImageFilter.MaxFilter(17))) == 0
         with tempfile.TemporaryDirectory() as tmp:
             for effect in EFFECTS:
                 with self.subTest(effect=effect):
                     animation = Motion(photo, mask, effect, 90)
                     a, b = animation.frame(0), animation.frame(10)
                     self.assertFalse(np.array_equal(a, b))
-                    np.testing.assert_array_equal(np.asarray(b)[outside], np.asarray(photo)[outside])
+                    if effect == "烟汽扰动":
+                        self.assertGreater(np.abs(np.asarray(b)[outside].astype(int)
+                                                  - np.asarray(photo)[outside].astype(int)).sum(), 0)
+                        np.testing.assert_array_equal(np.asarray(b)[far], np.asarray(photo)[far])
+                    else:
+                        np.testing.assert_array_equal(np.asarray(b)[outside], np.asarray(photo)[outside])
                     np.testing.assert_array_equal(a, animation.frame(FRAMES))
                     path = Path(tmp) / "动效.webp"
                     export_webp(animation, path)
@@ -1327,13 +1523,20 @@ class CudaMotionTests(unittest.TestCase):
         mask = Image.new("L", photo.size)
         ImageDraw.Draw(mask).rectangle((35, 18, 131, 80), fill=255)
         original = np.asarray(photo)
+        outside = np.asarray(mask) == 0
+        far = np.asarray(mask.filter(ImageFilter.MaxFilter(17))) == 0
         for effect in EFFECTS:
             with self.subTest(effect=effect):
                 motion = Motion(photo, mask, effect, 90, device=self.device)
                 self.assertEqual(motion.gpu.photo.device.type, "cuda")
                 first, later = np.asarray(motion.frame(0)), np.asarray(motion.frame(10.5))
                 self.assertFalse(np.array_equal(first, later))
-                np.testing.assert_array_equal(later[np.asarray(mask) == 0], original[np.asarray(mask) == 0])
+                if effect == "烟汽扰动":
+                    self.assertGreater(np.abs(later[outside].astype(int)
+                                              - original[outside].astype(int)).sum(), 0)
+                    np.testing.assert_array_equal(later[far], original[far])
+                else:
+                    np.testing.assert_array_equal(later[outside], original[outside])
                 np.testing.assert_array_equal(first, np.asarray(motion.frame(FRAMES)))
                 weaker = Motion(photo, mask, effect, 10, device=self.device)
                 strong_diff = np.abs(later.astype(float) - original).mean()
@@ -1341,8 +1544,62 @@ class CudaMotionTests(unittest.TestCase):
                 self.assertGreater(strong_diff, weak_diff)
                 changed_source = Image.new("RGBA", photo.size, (25, 80, 140, 180))
                 changed = np.asarray(motion.frame(10.5, changed_source))
-                np.testing.assert_array_equal(changed[np.asarray(mask) == 0],
-                                              np.asarray(changed_source)[np.asarray(mask) == 0])
+                if effect == "烟汽扰动":
+                    self.assertGreater(np.abs(changed[outside].astype(int)
+                                              - np.asarray(changed_source)[outside].astype(int)).sum(), 0)
+                    np.testing.assert_array_equal(changed[far], np.asarray(changed_source)[far])
+                else:
+                    np.testing.assert_array_equal(changed[np.asarray(mask) == 0],
+                                                  np.asarray(changed_source)[np.asarray(mask) == 0])
+
+    def test_gpu_rain_angle_tilts_streak_and_loops(self):
+        photo = Image.new("RGBA", (100, 100), (0, 0, 0, 255))
+        mask = Image.new("L", photo.size, 255)
+        for angle, endpoint in ((45, 26), (-45, 14)):
+            with self.subTest(angle=angle):
+                animation = Motion(photo, mask, "细雨朦朦", 100, device=self.device,
+                                   params={"angle": angle})
+                animation.raindrops = [(20, 10, 10, 48, 120)]
+                first = animation.frame(0)
+                self.assertGreater(first.getpixel((endpoint, 16))[0], 0)
+                self.assertEqual(first.getpixel((40 - endpoint, 16)), photo.getpixel((40 - endpoint, 16)))
+                np.testing.assert_array_equal(np.asarray(animation.frame(FRAMES)), np.asarray(first))
+
+    def test_gpu_rain_stays_continuous_over_partial_mask(self):
+        photo = Image.new("RGBA", (320, 240), (0, 0, 0, 255))
+        mask = Image.new("L", photo.size)
+        ImageDraw.Draw(mask).rectangle((80, 60, 240, 180), fill=255)
+        animation = Motion(photo, mask, "细雨朦朦", 80, device=self.device)
+        counts = []
+        for i in list(range(0, FRAMES, 4)) + list(range(FRAMES - FPS, FRAMES)):
+            active = np.asarray(animation.frame(i))[:, :, 0] > 0
+            counts.append((i, int(active.sum()), int(active[:120].sum()), int(active[120:].sum())))
+        totals = [count[1] for count in counts]
+        self.assertGreater(min(totals), 0)
+        self.assertGreaterEqual(min(totals), max(totals) * 0.8)
+        for i, total, top, bottom in counts:
+            if i >= FRAMES - FPS:
+                self.assertGreater(total, 0)
+                self.assertGreater(top, 0)
+                self.assertGreater(bottom, 0)
+
+    def test_gpu_snow_stays_continuous_over_partial_mask(self):
+        photo = Image.new("RGBA", (320, 240), (0, 0, 0, 255))
+        mask = Image.new("L", photo.size)
+        ImageDraw.Draw(mask).rectangle((80, 60, 240, 180), fill=255)
+        animation = Motion(photo, mask, "飘雪", 80, device=self.device)
+        counts = []
+        for i in list(range(0, FRAMES, 4)) + list(range(FRAMES - FPS, FRAMES)):
+            active = np.asarray(animation.frame(i))[:, :, 0] > 0
+            counts.append((i, int(active.sum()), int(active[:120].sum()), int(active[120:].sum())))
+        totals = [count[1] for count in counts]
+        self.assertGreater(min(totals), 0)
+        self.assertGreaterEqual(min(totals), max(totals) * 0.8)
+        for i, total, top, bottom in counts:
+            if i >= FRAMES - FPS:
+                self.assertGreater(total, 0)
+                self.assertGreater(top, 0)
+                self.assertGreater(bottom, 0)
 
     def test_gpu_export_webp_and_nvenc_mp4(self):
         photo = Image.new("RGBA", (160, 100), (20, 40, 60, 255))

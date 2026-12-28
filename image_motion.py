@@ -34,6 +34,8 @@ EFFECTS = WAVE_EFFECTS + PARTICLE_EFFECTS
 FPS, FRAMES = 12, 48
 PAN_MIN_FRAMES, PAN_MAX_FRAMES, PAN_FPS = 3, 4000, 24
 BRUSH_SHAPES = ("圆形", "方形", "横条", "竖条", "左斜", "右斜")
+BRUSH_SIDE_PIXELS = 2
+THIN_BRUSH_SHAPES = ("横条", "竖条", "左斜", "右斜")
 BRUSH_ICONS = {
     "圆形": "brush_circle",
     "方形": "brush_square",
@@ -85,12 +87,16 @@ EFFECT_SPECS = {
     "细雨朦朦": EffectSpec("粒子", (
         ParameterSpec("density", "雨量", 0.25, 3, 1, 0.25, 2, "×", "雨丝数量倍率。"),
         ParameterSpec("length", "雨丝长度", 0.5, 3, 1, 0.25, 2, "×", "每根雨丝的长度倍率。"),
+        ParameterSpec("angle", "下落角度", -60, 60, 0, 5, 0, "°",
+                      "0° 垂直下落，正值向右倾斜，负值向左倾斜。"),
         ParameterSpec("speed", "下落速度", 0.25, 4, 1, 0.25, 2, "×", "雨丝下落的快慢。"),
     ), hint="全图叠加下落的细雨。"),
     "烟汽扰动": EffectSpec("粒子", (
-        ParameterSpec("frequency", "扰动频率", 1, 8, 2, 1, 0, "", "烟汽扰动的空间频率。"),
-        ParameterSpec("speed", "飘动速度", 0.25, 4, 1, 0.25, 2, "×", "烟汽飘动的快慢。"),
-    ), hint="柔和扭曲画面，适合烟雾、热气。"),
+        ParameterSpec("density", "烟量", 0.25, 3, 1, 0.25, 2, "×", "烟缕和烟雾颗粒的数量倍率。"),
+        ParameterSpec("size", "烟团大小", 0.5, 3, 1, 0.25, 2, "×", "每团烟雾颗粒的大小倍率。"),
+        ParameterSpec("sway", "飘散幅度", 0.25, 3, 1, 0.25, 2, "×", "烟缕左右摆动的幅度和扩散程度。"),
+        ParameterSpec("speed", "飘动速度", 0.25, 4, 1, 0.25, 2, "×", "烟雾上升飘动的快慢。"),
+    ), hint="粒子生成上升的缕缕青烟，适合香烟、蒸汽、热饮。"),
     "星空闪烁": EffectSpec("粒子", (
         ParameterSpec("density", "星星数量", 0.25, 3, 1, 0.25, 2, "×", "星星和大型星光的数量倍率。"),
         ParameterSpec("speed", "闪烁速度", 0.25, 4, 1, 0.25, 2, "×", "星光闪烁的快慢。"),
@@ -178,6 +184,12 @@ class Motion:
         self.mask = mask.filter(ImageFilter.GaussianBlur(max(0.7, min(photo.size) / 550)))
         # Feather inside the selected region, leaving everything outside unchanged.
         self.mask = Image.composite(self.mask, Image.new("L", photo.size), mask)
+        self.mask_spread = 0.0
+        if effect == "烟汽扰动":
+            # Smoke may drift slightly beyond the painted area with a soft edge.
+            self.mask_spread = max(2.0, min(photo.size) * 0.018)
+            soft = mask.filter(ImageFilter.GaussianBlur(self.mask_spread))
+            self.mask = soft.point([min(255, round(v * 1.8)) for v in range(256)])
         self.bounds = bounds
         x0, y0, x1, y1 = bounds
         rng = np.random.default_rng(42)
@@ -185,6 +197,7 @@ class Motion:
         self.large_stars = []
         self.raindrops = []
         self.snowflakes = []
+        self.smoke_particles = []
         if effect == "星空闪烁":
             ys, xs = np.nonzero(np.asarray(mask))
             density = self.params["density"]
@@ -197,29 +210,56 @@ class Motion:
                 self.large_stars.append((int(xs[idx]), int(ys[idx]), rng.uniform(0, math.tau),
                                          int(rng.integers(1, 4)), rng.uniform(0.8, 1.3)))
         elif effect == "细雨朦朦":
-            ys, xs = np.nonzero(np.asarray(mask))
-            count = min(6000, max(1, round(len(xs) * 0.003 * self.params["density"])))
+            count = min(6000, max(1, round((x1 - x0) * (y1 - y0) * 0.003 * self.params["density"])))
             length_factor = self.params["length"]
             speed = self.params["speed"]
-            for idx in rng.choice(len(xs), count, replace=True):
-                self.raindrops.append((int(xs[idx]), int(ys[idx]),
+            for _ in range(count):
+                self.raindrops.append((int(rng.integers(x0, x1)), int(rng.integers(y0, y1)),
                                        max(2, round(photo.height * rng.uniform(0.006, 0.018) * length_factor)),
                                        max(1, round(photo.height * rng.uniform(0.3, 1.2) * speed)),
                                        round(rng.uniform(45, 105) * self.strength)))
+        elif effect == "烟汽扰动":
+            width, height = x1 - x0, y1 - y0
+            density = self.params["density"]
+            size = self.params["size"]
+            sway_factor = self.params["sway"]
+            aspect = math.sqrt(width / max(1, height))
+            columns = max(2, min(44, round(7 * density * aspect)))
+            base_radius = max(1.5, min(width, height) * 0.024 * size)
+            per_column = 34
+            for column in range(columns):
+                base_x = width * (column + rng.uniform(0.25, 0.75)) / columns
+                wave_phase = rng.uniform(0, 1)
+                curl = rng.uniform(0.7, 1.3) * rng.choice((-1, 1))
+                amp = min(width * 0.16,
+                          min(width, height) * rng.uniform(0.02, 0.055) * sway_factor)
+                drift = min(width, height) * rng.uniform(-0.06, 0.06) * sway_factor
+                top = height * rng.uniform(-0.1, 0.1)
+                bottom = height * rng.uniform(1.04, 1.12)
+                wisp_alpha = rng.uniform(0.55, 1.0)
+                for _ in range(per_column):
+                    offset = (rng.uniform(0.1, 0.9) + _) / per_column
+                    radius_factor = rng.uniform(0.85, 1.15)
+                    spread = rng.normal(0, base_radius * rng.uniform(0.5, 1.2) * sway_factor)
+                    alpha_factor = wisp_alpha * rng.uniform(0.65, 1.15)
+                    self.smoke_particles.append((base_x + rng.normal(0, base_radius * 0.25),
+                                                 offset, wave_phase, amp, curl, drift, top, bottom,
+                                                 spread, radius_factor, alpha_factor))
         elif effect == "飘雪":
-            ys, xs = np.nonzero(np.asarray(mask))
-            count = min(1000, max(1, round(len(xs) * 0.0012 * self.params["density"])))
+            width, height = x1 - x0, y1 - y0
+            count = min(1000, max(1, round(width * height * 0.0012 * self.params["density"])))
             size = self.params["size"]
             speed = self.params["speed"]
             sway_factor = self.params["sway"]
             base_radius = max(1, min(photo.size) / 220)
-            for idx in rng.choice(len(xs), count, replace=True):
+            for _ in range(count):
                 radius = max(1, round(base_radius * rng.uniform(0.6, 1.4) * size))
-                travel = max(1, round(photo.height * rng.uniform(0.25, 0.65) * speed))
+                travel = max(1, round(height * rng.uniform(0.25, 0.65) * speed))
                 offset = rng.uniform(0, math.tau)
-                sway = max(1.0, min(photo.size) * 0.035 * rng.uniform(0.4, 1.2) * sway_factor)
+                sway = max(1.0, min(width, height) * 0.035 * rng.uniform(0.4, 1.2) * sway_factor)
                 alpha = max(1, min(255, round(rng.uniform(140, 240) * self.strength)))
-                self.snowflakes.append((int(xs[idx]), int(ys[idx]), radius, travel, offset, sway, alpha))
+                self.snowflakes.append((int(rng.integers(x0, x1)), int(rng.integers(y0, y1)),
+                                        radius, travel, offset, sway, alpha))
         self.amplitude = min(x1 - x0, y1 - y0) * (.009 if effect == "水波微漾" else .026) * self.strength
         self.device = device
         self.gpu = None
@@ -235,15 +275,25 @@ class Motion:
         if self.effect == "细雨朦朦":
             rain = Image.new("RGBA", photo.size)
             draw = ImageDraw.Draw(rain)
+            angle = math.radians(self.params["angle"])
+            dx, dy = math.sin(angle), math.cos(angle)
+            phase = (i % self.frame_count) / self.frame_count
+            bx0, by0, bx1, by1 = self.bounds
+            bw, bh = bx1 - bx0, by1 - by0
             for x, y, length, travel, opacity in self.raindrops:
-                top = (y + round(travel * (i % self.frame_count) / self.frame_count)) % photo.height
-                bottom = top + length - 1
+                x0 = bx0 + round((x - bx0 + dx * travel * phase) % bw) % bw
+                y0 = by0 + round((y - by0 + dy * travel * phase) % bh) % bh
+                x1 = round(x0 + dx * (length - 1))
+                y1 = round(y0 + dy * (length - 1))
                 color = (210, 225, 255, opacity)
-                if bottom < photo.height:
-                    draw.line((x, top, x, bottom), fill=color)
-                else:
-                    draw.line((x, top, x, photo.height - 1), fill=color)
-                    draw.line((x, 0, x, bottom % photo.height), fill=color)
+                kx0 = math.ceil((bx0 - max(x0, x1)) / bw)
+                kx1 = math.floor((bx1 - 1 - min(x0, x1)) / bw)
+                ky0 = math.ceil((by0 - max(y0, y1)) / bh)
+                ky1 = math.floor((by1 - 1 - min(y0, y1)) / bh)
+                for kx in range(kx0, kx1 + 1):
+                    for ky in range(ky0, ky1 + 1):
+                        draw.line((x0 + kx * bw, y0 + ky * bh,
+                                   x1 + kx * bw, y1 + ky * bh), fill=color)
             moved = Image.alpha_composite(photo, rain)
             moved.putalpha(photo.getchannel("A"))
         elif self.effect == "星空闪烁":
@@ -276,18 +326,60 @@ class Motion:
             light = ImageChops.lighter(light, rays)
             moved = Image.composite(Image.new("RGBA", photo.size, (255, 255, 255)), photo, light)
             moved.putalpha(photo.getchannel("A"))
+        elif self.effect == "烟汽扰动":
+            x0, y0, x1, y1 = self.bounds
+            width, height = x1 - x0, y1 - y0
+            base_radius = max(1.5, min(width, height) * 0.024 * self.params["size"])
+            phase = (i % self.frame_count) / self.frame_count * self.params["speed"]
+            peak_alpha = 145 * self.strength
+            pad = max(4, math.ceil(self.mask_spread * 3 + base_radius * 1.5))
+            cx0, cy0 = max(0, x0 - pad), max(0, y0 - pad)
+            cx1, cy1 = min(photo.width, x1 + pad), min(photo.height, y1 + pad)
+            offset_x, offset_y = x0 - cx0, y0 - cy0
+            blobs = []
+            for (base_x, offset, wave_phase, amp, curl, drift, top, bottom,
+                 spread, radius_factor, alpha_factor) in self.smoke_particles:
+                life = (phase + offset) % 1.0
+                fade = math.sin(math.pi * life)
+                if fade <= 0.01:
+                    continue
+                fade **= 1.4
+                wave = (0.65 * math.sin(math.tau * (wave_phase + curl * life))
+                        + 0.35 * math.sin(math.tau * (2 * wave_phase - 0.7 * curl * life)))
+                x = offset_x + base_x + drift * life + amp * wave + spread * life ** 1.2
+                y = offset_y + bottom + (top - bottom) * life
+                radius = base_radius * radius_factor * (0.55 + 1.55 * life ** 0.9)
+                alpha = round(peak_alpha * fade * alpha_factor)
+                if alpha > 0:
+                    blobs.append((alpha, x, y, radius))
+            blobs.sort(key=lambda blob: blob[0])
+            layer = Image.new("L", (cx1 - cx0, cy1 - cy0), 0)
+            draw = ImageDraw.Draw(layer)
+            for alpha, x, y, radius in blobs:
+                draw.ellipse((x - radius, y - radius, x + radius, y + radius),
+                             fill=min(255, alpha))
+            layer = layer.filter(ImageFilter.GaussianBlur(max(1.0, base_radius * 0.75)))
+            alpha_layer = Image.new("L", photo.size, 0)
+            alpha_layer.paste(layer, (cx0, cy0))
+            smoke = Image.new("RGBA", photo.size, (208, 224, 228, 0))
+            smoke.putalpha(alpha_layer)
+            moved = Image.alpha_composite(photo, smoke)
+            moved.putalpha(photo.getchannel("A"))
         elif self.effect == "飘雪":
+            x0, y0, x1, y1 = self.bounds
+            width, height = x1 - x0, y1 - y0
+            phase = (i % self.frame_count) / self.frame_count
             snow = Image.new("RGBA", photo.size)
             draw = ImageDraw.Draw(snow)
             for x, y, radius, travel, offset, sway, alpha in self.snowflakes:
-                top = (y + travel * (i % self.frame_count) / self.frame_count) % photo.height
-                center_x = (x + sway * math.sin(base_phase + offset)) % photo.width
+                top = y0 + ((y - y0) + travel * phase) % height
+                center_x = x0 + ((x - x0) + sway * math.sin(base_phase + offset)) % width
                 draw.ellipse((round(center_x) - radius, round(top) - radius,
                               round(center_x) + radius, round(top) + radius),
                              fill=(255, 255, 255, alpha))
             moved = Image.alpha_composite(photo, snow)
             moved.putalpha(photo.getchannel("A"))
-        elif self.effect in ("烟汽扰动", "长发飘逸", "枝叶摇曳"):
+        elif self.effect in ("长发飘逸", "枝叶摇曳"):
             x0, y0, x1, y1 = self.bounds
             width, height = x1 - x0, y1 - y0
             amplitude = min(width, height) * 0.045 * self.strength
@@ -296,11 +388,7 @@ class Motion:
 
             def point(x, y):
                 u, t = (x - x0) / width, (y - y0) / height
-                if self.effect == "烟汽扰动":
-                    dx = amplitude * (0.65 * math.sin(phase + math.tau * frequency * t + 2 * u)
-                                      + 0.35 * math.sin(2 * phase + math.tau * t + 4 * u))
-                    dy = amplitude * 0.35 * math.sin(phase + math.tau * t + 3 * u)
-                elif self.effect == "长发飘逸":
+                if self.effect == "长发飘逸":
                     sway = t ** 1.5
                     dx = amplitude * sway * (0.75 * math.sin(phase - frequency * t + frequency * u)
                                              + 0.25 * math.sin(2 * phase + math.tau * u - t))
@@ -781,23 +869,13 @@ class Canvas(QLabel):
     def stamp(self, draw, x, y, radius, ink):
         if self.shape == "方形":
             draw.rectangle((x - radius, y - radius, x + radius, y + radius), fill=ink)
-        elif self.shape in ("横条", "竖条"):
+        elif self.shape in THIN_BRUSH_SHAPES:
             long_radius = max(1, round(radius * 1.5))
-            short_radius = max(1, round(radius * 0.35))
-            if self.shape == "横条":
-                draw.rectangle((x - long_radius, y - short_radius,
-                                x + long_radius, y + short_radius), fill=ink)
-            else:
-                draw.rectangle((x - short_radius, y - long_radius,
-                                x + short_radius, y + long_radius), fill=ink)
-        elif self.shape in ("左斜", "右斜"):
-            angle = math.pi / 4 if self.shape == "左斜" else -math.pi / 4
-            long_radius = radius * 1.5
-            short_radius = radius * 0.35
-            dx, dy = math.cos(angle) * long_radius, math.sin(angle) * long_radius
-            px, py = -math.sin(angle) * short_radius, math.cos(angle) * short_radius
-            draw.polygon(((x + dx + px, y + dy + py), (x + dx - px, y + dy - py),
-                          (x - dx - px, y - dy - py), (x - dx + px, y - dy + py)), fill=ink)
+            angle = {"横条": 0, "竖条": math.pi / 2,
+                     "左斜": math.pi / 4, "右斜": -math.pi / 4}[self.shape]
+            dx = math.cos(angle) * long_radius
+            dy = math.sin(angle) * long_radius
+            draw.line((x - dx, y - dy, x + dx, y + dy), fill=ink, width=BRUSH_SIDE_PIXELS)
         else:
             draw.ellipse((x - radius, y - radius, x + radius, y + radius), fill=ink)
 
@@ -812,7 +890,7 @@ class Canvas(QLabel):
         if self.last:
             x0, y0 = self.last
             distance = math.hypot(x - x0, y - y0)
-            step = max(1, round(radius * 0.5))
+            step = 1 if self.shape in THIN_BRUSH_SHAPES else max(1, round(radius * 0.5))
             for index in range(1, max(2, math.ceil(distance / step) + 1)):
                 progress = index / max(1, math.ceil(distance / step))
                 self.stamp(draw, round(x0 + (x - x0) * progress),
@@ -904,6 +982,7 @@ class MotionDialog(QDialog):
         self.setWindowIcon(app_icon())
         self.resize(1040, 660)
         self._duration_seconds = FRAMES / FPS
+        self._zoom_wheel_delta = 0
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         layout.addLayout(top)
@@ -1030,6 +1109,8 @@ class MotionDialog(QDialog):
         self.scroll = QScrollArea()
         self.scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.scroll.setWidget(self.canvas)
+        for target in (self.canvas, self.scroll, self.scroll.viewport()):
+            target.installEventFilter(self)
         layout.addWidget(self.scroll, 1)
         edit = QHBoxLayout()
         layout.addLayout(edit)
@@ -1053,7 +1134,8 @@ class MotionDialog(QDialog):
         self.brush_size.setRange(2, 100)
         self.brush_size.setValue(self.canvas.radius)
         self.brush_size.setSuffix(" px")
-        self.brush_size.setToolTip("笔刷粗细；缩放视图时保持屏幕上的笔刷大小。")
+        self.brush_size.setToolTip("笔刷粗细；缩放视图时保持屏幕上的笔刷大小；"
+                                   "横条、竖条、左斜、右斜的侧锋固定为 2px。")
         self.brush_size.valueChanged.connect(lambda value: setattr(self.canvas, "radius", value))
         self.brush_size_label = field_label("粗细", self.brush_size.toolTip())
         add_field(brush_layout, self.brush_size_label, self.brush_size)
@@ -1155,7 +1237,33 @@ class MotionDialog(QDialog):
         self.stop_preview()
         self.device_info.setText("渲染设备：预览或导出时检测；WebP 编码：CPU")
 
+    def wheel_zoom(self, event):
+        if not (event.modifiers() & Qt.KeyboardModifier.ControlModifier):
+            self._zoom_wheel_delta = 0
+            return False
+        delta = event.angleDelta().y()
+        if delta:
+            self._zoom_wheel_delta += delta
+            steps = int(self._zoom_wheel_delta / 120)
+            if not steps:
+                event.accept()
+                return True
+            self._zoom_wheel_delta -= steps * 120
+        else:
+            pixel = event.pixelDelta().y()
+            if not pixel:
+                return False
+            steps = 1 if pixel > 0 else -1
+        value = self.zoom.value() + steps * self.zoom.singleStep()
+        self.zoom.setValue(max(self.zoom.minimum(), min(self.zoom.maximum(), value)))
+        event.accept()
+        return True
+
     def eventFilter(self, watched, event):
+        if event.type() == QEvent.Type.Wheel and watched in (self.canvas, self.scroll,
+                                                            self.scroll.viewport()):
+            if self.wheel_zoom(event):
+                return True
         if event.type() == QEvent.Type.KeyPress and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             for field in (self.pan_duration, self.pan_seconds):
                 if watched is field.lineEdit():
